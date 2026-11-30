@@ -1,0 +1,44 @@
+﻿# Environment and secrets
+.env
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Django
+staticfiles/
+media/
+*.log
+
+# Database
+*.sqlite3
+*.db
+
+# Node.js
+node_modules/
+dist/
+build/
+npm-debug.log*
+
+# AI models and generated media
+models/*
+!models/.gitkeep
+outputs/*
+!outputs/.gitkeep
+
+# Local data
+data/*
+!data/.gitkeep
+
+# IDE and operating system
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

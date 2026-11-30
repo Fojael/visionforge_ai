@@ -1,0 +1,288 @@
+# VisionForge AI Project Status
+
+**Audit date:** 2026-11-30  
+**Phase:** 3.1 — Authentication and User Profile API complete  
+**Scope:** Phase 0 audit, Phase 1 backend foundation, Phase 2 database implementation and remediation, and Phase 3.1 authentication/profile APIs.
+
+## Executive summary
+
+The project now has a remediated PostgreSQL data model and a production-oriented authentication/profile API using JWT access and rotating refresh tokens. All 64 backend tests pass. The SimpleJWT blacklist migrations were applied only to `visionforge_ai`; rollback-only tests left no user, project, or token rows.
+
+Git was initialized at the workspace root without staging or committing files. The frontend and desktop application, domain-specific Django apps, and remaining product features have not been implemented.
+
+## Existing structure
+
+- `backend/`: Django project with `manage.py`, the `config` package, and the new `api` app.
+- `frontend/`, `desktop/`, `data/`, `models/`, `outputs/`, `docs/`, and `scripts/`: directories exist; they contained no files at audit time.
+- `.env`: present. Its values were not recorded in this report.
+- `.gitignore`: present.
+- `.vscode/settings.json`: sets `python.terminal.useEnvFile` to `true`.
+- `requirements.txt`: added with exact versions of the packages already installed in the project virtual environment.
+- No `pyproject.toml`, `package.json`, lockfile, or `.env.example` was found.
+
+## Verified environment
+
+| Component | Observed status |
+| --- | --- |
+| Project virtual environment | `.venv\Scripts\python.exe`, Python 3.13.6 |
+| Django | 5.2.19 |
+| Django REST Framework | 3.16.1 |
+| Psycopg | 3.3.9 |
+| python-dotenv | 1.2.4 |
+| PostgreSQL client | `psql` 18.4 |
+| PostgreSQL connection | Django connected to the configured PostgreSQL backend; `SELECT 1` succeeded |
+| FFmpeg / FFprobe | Both available on `PATH`, version 9.1 |
+| Django system check | `manage.py check --database default` passed with no issues |
+| Git | Repository initialized at workspace root; no files staged or committed |
+
+The machine specifications in the project brief were treated as user-provided; they were not independently measured.
+
+## Backend and configuration findings
+
+- `backend/config/settings.py` loads the root `.env` using `python-dotenv`.
+- `DJANGO_SECRET_KEY` and the database name, user, and password are required; missing values raise `ImproperlyConfigured`.
+- `DEBUG` defaults to false. `ALLOWED_HOSTS` defaults to localhost and loopback.
+- PostgreSQL is configured as the default database, with a 60-second persistent-connection lifetime.
+- Django's built-in apps, `rest_framework`, and `api.apps.ApiConfig` are registered.
+- `backend/config/urls.py` routes `/api/v1/` to the API app while retaining the existing Django admin route.
+- Django REST Framework defaults to JWT and session authentication with `IsAuthenticated` permissions. Only health, registration, login, and token refresh are public; authentication endpoints use scoped throttles.
+- `GET /api/v1/health/` returns `{"status": "ok"}`; unsupported methods are rejected.
+- No custom structured logging, upload validation, media settings, or deployment security settings have been configured.
+- The `.gitignore` excludes `.env`, the virtual environment, generated media/model/data contents, and `.vscode`; it allows `.env.example` and `.gitkeep` files, but neither an example environment file nor directory placeholders were present. Git confirmed `.env` is ignored.
+
+## Database and migration state after Phase 1
+
+A read-only `SELECT 1` through Django succeeded against the configured PostgreSQL connection and is covered by an automated test. At the end of Phase 1, the tests used standard `unittest.TestCase` classes, so Django did not create a test database. No migrations had been applied at that point.
+
+## Phase 1 verification
+
+- `manage.py check`: passed with no issues.
+- `manage.py test api`: passed; 3 tests run.
+- `python -m pip check`: passed with no broken requirements.
+- Pylance syntax checks: no syntax errors in the changed Python files.
+- The migration plan remains unapplied after testing.
+
+## Phase 1 files created or modified
+
+- Created `requirements.txt`.
+- Created the `backend/api/` app scaffold: `__init__.py`, `admin.py`, `apps.py`, `models.py`, and `migrations/__init__.py`.
+- Created `backend/api/urls.py`, `backend/api/views.py`, and `backend/api/tests.py`.
+- Modified `backend/config/settings.py` and `backend/config/urls.py`.
+- Updated `docs/PROJECT_STATUS.md`.
+- Initialized Git metadata in `.git/`; no files were staged or committed.
+
+## Missing components
+
+- Safe `.env.example` template (the existing `.env` remains unchanged).
+- Structured logging and deployment security settings.
+- Application data models and a reviewed project migration plan.
+- Project, storyboard, media, generation, and rendering APIs.
+- React/Vite frontend and Tauri desktop application.
+- AI provider interfaces and mock providers.
+- Video-processing services and task orchestration.
+
+## Recommended next step
+
+Phase 3.1 is complete. Wait for approval before starting Phase 3.2. The existing `.env` remains unchanged. No Celery, Redis, Docker, ComfyUI, PyTorch, or AI models were installed.
+
+## Phase 2 — Database Architecture
+
+### Implemented Django applications and models
+
+- **Accounts:** `accounts.User` is the UUID-based `AUTH_USER_MODEL`; `UserProfile` stores versioned preferences. Email addresses are trimmed and Unicode-casefolded before persistence and authentication. Django password hashing, groups, permissions, and sessions remain enabled. A case-insensitive database uniqueness constraint supplements the required unique `USERNAME_FIELD`.
+- **Projects:** `VideoProject`, `Storyboard`, `Scene`, and immutable `PromptRevision` support multiple projects per owner, ordered scenes, storyboard revisions, scoped prompts, and versioned JSON configuration.
+- **Generation:** `PipelineJob` is shared by generation and render work; `GenerationJob` captures mode, prompt, provider deployment, settings, and execution snapshots; `RenderJob` captures render settings. `JobEvent` and `GenerationHistory` are append-only; `ComputeUsage` stores separate estimates and actuals.
+- **Assets:** `MediaAsset`, `SceneAsset`, `GeneratedClip`, `AudioAsset`, `SubtitleTrack`, `SubtitleCue`, `ExportedVideo`, and `AssetDeletionRequest` model uploaded/generated media, audio, captions, exports, and storage deletion work.
+- **Inference:** `AIProvider`, `AIModel`, `ModelVersion`, `ProviderModel`, and `ComputeResource` store provider execution/cost policy, model licensing and capability metadata, deployments, and local/remote hardware metadata.
+
+### Relationships, constraints, and deletion policy
+
+- Project ownership is protected from accidental hard account deletion; accounts must go through anonymization. Anonymization disables login, removes the profile and permissions, replaces identifying account fields, and starts the configured project-retention period.
+- Projects own storyboards, prompts, jobs, subtitle tracks, and media metadata. Storyboards own ordered scenes. Scene-asset links and generated clips validate that every referenced object belongs to the same project.
+- Generation/render details are one-to-one with pipeline jobs. Generation jobs protect prompt and provider references and reject changes to execution configuration after a job starts. Retries create linked jobs and require fresh explicit consent for paid execution.
+- Database constraints enforce unique project slugs per owner, scene positions, storyboard/prompt revisions, idempotency keys, selected scene takes, subtitle cue ordering/timing, export variants, and positive sizes/durations/progress values.
+- UUID primary keys are used for user-facing/domain records; append-only job events use bigint keys. Model timestamps are Django-managed and timezone-aware.
+- Direct project deletion is blocked unless the project has passed retention. Expired-project cleanup queues storage keys in an outbox before deleting database metadata.
+
+### State transitions and execution/cost safeguards
+
+Pipeline states are `queued`, `validating`, `running`, `retry_wait`, `cancel_requested`, `succeeded`, `failed`, and `cancelled`. Allowed transitions are:
+
+| From | To |
+| --- | --- |
+| queued | validating, cancelled |
+| validating | running, retry_wait, failed, cancelled |
+| running | retry_wait, cancel_requested, succeeded, failed |
+| retry_wait | queued, cancelled, failed |
+| cancel_requested | cancelled, succeeded, failed |
+| succeeded, failed, cancelled | none |
+
+Failed jobs can be retried as new jobs linked by `retry_of`; paid retries require a new explicit boolean consent. Local providers are no-cost. Hosted free providers require declared quotas, terms, and verification within 90 days. Paid providers require opt-in; providers with unknown cost remain disabled. Provider credential fields are not stored, endpoint URLs reject embedded credentials/query strings, and log/config validators reject credential-like keys and values.
+
+Generation settings, prompt revisions, model versions, provider deployments, cost policy, terms/quota snapshots, and render settings are persisted so job records retain the configuration used at request time.
+
+### Media storage and retention
+
+Media bytes are stored through Django's storage abstraction, not in PostgreSQL. `MediaAsset.file` stores a relative opaque storage key; the default backend uses the configured local media directory. Uploads are size/type-extension checked, quarantined, and not attachable until verification. FFprobe verifies media structure and detected format; subtitle verification checks UTF-8 and SRT/VTT structure. Deletion uses an outbox so database metadata and file removal can be retried safely.
+
+The `process_asset_retention` management command purges expired projects and processes due storage-deletion requests. It is not scheduled automatically because Celery/Redis have not been approved or installed.
+
+### Migration and database safety
+
+The database was confirmed as `visionforge_ai`, with no existing tables, before the initial migration plan was applied. All application migrations were run with `--database default`; no other PostgreSQL database was selected or modified.
+
+Created and applied:
+
+- `accounts/migrations/0001_initial.py`
+- `projects/migrations/0001_initial.py`
+- `inference/migrations/0001_initial.py`
+- `generation/migrations/0001_initial.py`
+- `generation/migrations/0002_alter_generationjob_settings_snapshot_and_more.py`
+- `assets/migrations/0001_initial.py`
+
+The standard Django `contenttypes`, `auth`, `admin`, and `sessions` migrations were also applied to `visionforge_ai`. `migrate --check` reports no unapplied migrations, and `makemigrations --check --dry-run` reports no model changes. Database verification after testing confirmed the current database is still `visionforge_ai`, both user and project row counts are zero, and no `test_visionforge_ai` database exists.
+
+### Phase 2 verification
+
+- `manage.py check`: passed.
+- `manage.py migrate --check --database default`: passed.
+- `manage.py makemigrations --check --dry-run`: passed with no changes.
+- `manage.py test accounts projects inference generation assets api`: **35 tests passed**. The explicitly labeled command is needed from the repository root because app tests are under `backend/`.
+- `python -m pip check`: passed; no broken requirements.
+- Pylance workspace diagnostics: no errors; remaining informational unused-import/unused-parameter warnings are in scaffold or override signatures.
+- Test strategy: rollback-only transactions against the dedicated database because the application role cannot create a test database. Post-test row counts confirmed test data was rolled back.
+
+### Limitations and remaining work
+
+- No antivirus scanner is installed; FFprobe and subtitle checks validate structure/type, not malware.
+- The default filesystem storage is configured; no object-storage provider is configured.
+- The retention command must be invoked manually or scheduled by the operator.
+- No live inference adapters, provider credentials, external services, or AI models have been installed or integrated.
+- APIs for the new domain models have not been implemented; that work belongs to later phases.
+
+### Phase 2 files created or modified
+
+- Custom authentication and profiles: `backend/accounts/models.py`, `managers.py`, `forms.py`, `admin.py`, `services.py`, and `tests.py`.
+- Shared validation/testing: `backend/common/models.py`, `testing.py`.
+- Project schema and ownership: `backend/projects/models.py`, `validators.py`, `services.py`, and `tests.py`.
+- Provider/compute schema: `backend/inference/models.py` and `tests.py`.
+- Job/history/usage schema: `backend/generation/models.py`, `services.py`, and `tests.py`.
+- Media lifecycle: `backend/assets/models.py`, `services.py`, `tests.py`, and `management/commands/process_asset_retention.py`.
+- Configuration: `backend/config/settings.py`.
+- Migrations: the six files listed above, plus each app's migration package initializer.
+- Standard app scaffolding created for `accounts`, `projects`, `inference`, `generation`, and `assets`: each app has `__init__.py`, `admin.py`, `apps.py`, `views.py`, and `migrations/__init__.py`. `backend/common/` also has `__init__.py`.
+- Documentation: `docs/PROJECT_STATUS.md`.
+
+## Phase 2.2 — Integrity and Security Remediation
+
+All eight Phase 2.1 Database Audit findings are **fully resolved** within the Phase 2 architecture and documented security assumptions.
+
+### Finding-by-finding resolution
+
+1. **Finding 1 — Retry idempotency:**
+   - Added partial unique constraint `pipeline_retry_of_uniq` on `PipelineJob.retry_of` (`retry_of IS NOT NULL`), guaranteeing at most one direct retry job per failed job while preserving multi-step retry chains (`job -> retry_1 -> retry_2`).
+   - Centralized retry logic in `generation.services.retry_job()` (with `PipelineJob.retry()` delegating to it) under `transaction.atomic()` and `select_for_update()` on the source job, assigning a deterministic idempotency key (`retry:{source.pk}` when none is provided), handling `IntegrityError`, rechecking provider availability and paid-usage consent, and returning the existing retry on repeated calls with matching idempotency keys while rejecting mismatched keys.
+2. **Finding 2 — Job lifecycle integrity:**
+   - Centralized job status transitions and progress updates in `generation.services.transition_job_status()` and `generation.services.update_job_progress()` (`PipelineJob.transition_to()` and `PipelineJob.update_progress()` delegate to these services).
+   - Protected `PipelineJob.save()` with a `ContextVar` guard (`_LIFECYCLE_SERVICE_ACTIVE`) so direct saves cannot modify lifecycle fields (`status`, `progress`, `started_at`, `completed_at`, `attempt_count`, `error_code`, `error_message`) or create jobs outside `queued` state with `progress=0`.
+   - Added `PipelineJobQuerySet` (via `ProtectedWriteQuerySet`) blocking bulk `update()`/`bulk_update()` on lifecycle and ownership fields.
+   - Added database `CheckConstraint`s: `pipeline_job_status_valid_ck`, `pipeline_job_type_valid_ck`, `pipeline_job_running_started_ck`, and `pipeline_job_succeeded_progress_ck`.
+3. **Finding 3 — Project retention and upload/purge race:**
+   - Added `CheckConstraint` `project_retention_after_delete_ck` (`retention_until IS NULL OR retention_until >= deleted_at`) and matching `VideoProject.clean()` / `VideoProjectQuerySet.update()` validation.
+   - Added `VideoProjectQuerySet.delete(allow_purge=False)` so QuerySet `.delete()` cannot bypass `VideoProject.delete()` retention checks.
+   - Wrapped `create_quarantined_upload()` in `transaction.atomic()` with `VideoProject.objects.select_for_update()`, rejecting soft-deleted or expired projects before touching storage and cleaning up any stored file if `MediaAsset.save()` fails.
+4. **Finding 4 — Ownership and cross-project integrity:**
+   - Added `created_by` owner checks in `Storyboard.clean()` and `PromptRevision.clean()`.
+   - Added `ProtectedWriteQuerySet` subclasses across `projects`, `generation`, and `assets` models to block bulk `update()` and validate `bulk_create()`/`bulk_update()` on ownership and cross-project foreign-key fields.
+   -Note: Cross-table ownership/project matching rules are enforced in Python model/service/QuerySet layers rather than PostgreSQL composite foreign keys.
+5. **Finding 5 — Verified media requirements:**
+   - Added shared `validate_verified_asset()` and enforced `MediaAsset.Status.READY` consistently across `SceneAsset`, `GeneratedClip`, `AudioAsset`, `SubtitleTrack` (when `sidecar_asset` is set), and `ExportedVideo`.
+   - Updated `save()` on all five models to lock the referenced `MediaAsset` with `select_for_update()` inside `transaction.atomic()` before `full_clean()`, and added `attach_scene_asset()` and `attach_subtitle_sidecar()` service paths.
+6. **Finding 6 — Paid-provider consent at dispatch:**
+   - Added `_evaluate_dispatch_policy()` in `transition_job_status()` to recheck `deployment.is_enabled`, `model_version.is_active`, `provider.permits_execution(...)`, and `paid_usage_authorized_at` immediately before entering `validating` or `running`.
+   - Added `revoke_paid_usage_consent()` for pre-execution consent revocation and recorded auditable `JobEvent` entries (`policy_decision: "allowed"` on `status_changed`, and committed `dispatch_blocked` events when rejected).
+7. **Finding 7 — Prompt revision immutability:**
+   - Blocked `PromptRevision.delete()`, `PromptRevisionQuerySet.update()`, `bulk_update()`, and `delete()`.
+   - Added PostgreSQL trigger `projects_promptrevision_immutable_trg` (`BEFORE UPDATE OR DELETE` on `projects_promptrevision`) blocking all `UPDATE`s and blocking `DELETE`s unless the parent `VideoProject` is soft-deleted and past `retention_until` (allowing `purge_expired_project()`).
+   - Added `projects.services.create_prompt_revision()` to create new revisions safely.
+8. **Finding 8 — Retry-safe media deletion:**
+   - Updated `process_asset_deletion()` to catch any `Exception` during storage deletion (marking `AssetDeletionRequest.status = FAILED`), verify `not storage.exists(storage_key)` before marking `COMPLETED`, and update `MediaAsset` to `DELETED` atomically with completion.
+   - Updated `process_due_asset_deletions()` to continue processing remaining due requests when one fails and return the count of completed requests.
+   - Documented storage idempotency: Django's `FileSystemStorage` and `InMemoryStorage` `delete()` methods are idempotent when a file is already missing.
+
+### New constraints and migrations
+
+- `projects/migrations/0002_videoproject_project_retention_after_delete_ck.py`:
+  - `project_retention_after_delete_ck` (`CHECK` constraint on `projects_videoproject`)
+  - `projects_promptrevision_immutability_guard()` and `projects_promptrevision_immutable_trg` (`BEFORE UPDATE OR DELETE` trigger on `projects_promptrevision`)
+- `generation/migrations/0003_pipelinejob_pipeline_retry_of_uniq_and_more.py`:
+  - `pipeline_retry_of_uniq` (partial `UNIQUE` index on `generation_pipelinejob.retry_of_id`)
+  - `pipeline_job_status_valid_ck`, `pipeline_job_type_valid_ck`, `pipeline_job_running_started_ck`, `pipeline_job_succeeded_progress_ck` (`CHECK` constraints on `generation_pipelinejob`)
+
+### Phase 2.2 verification
+
+- `manage.py check --database default`: passed with 0 issues.
+- `manage.py migrate --check --database default`: passed with no unapplied migrations.
+- `manage.py makemigrations --check --dry-run`: passed with no pending model changes.
+- `python -m pip check`: passed with no broken requirements.
+- `manage.py test accounts projects inference generation assets api`: **46 tests passed** (35 existing + 11 new regression tests covering all 8 findings, using `InMemoryStorage` and rollback-only transactions).
+- Database verification: active database confirmed as `visionforge_ai`, `User.objects.count() == 0`, `VideoProject.objects.count() == 0`.
+
+### Remaining limitations and security assumptions
+
+- **Privileged database bypasses:** A PostgreSQL superuser or table owner executing raw SQL with `ALTER TABLE ... DISABLE TRIGGER` / `DROP TRIGGER`, or executing direct `UPDATE`/`DELETE` on `generation_pipelinejob` outside the Django application, can bypass Python/trigger guards.
+- **Cross-project integrity scope:** Cross-table project and owner matching is enforced in Python (`clean()`, `save()`, services, and `ProtectedWriteQuerySet`), not via PostgreSQL composite foreign keys; raw SQL or `Model.objects.raw()` / `cursor.execute()` is outside ORM enforcement.
+- **Storage backend assumption:** Future object-storage backends configured via `DJANGO_STORAGE_BACKEND` must preserve idempotent `delete()` semantics for missing keys and accurate `exists()` checks.
+
+## Phase 3.1 — Authentication and User Profile API
+
+### Authentication architecture
+
+- Uses the existing UUID-based `accounts.User`, normalized email manager, and `UserProfile`; no models were recreated.
+- Adds `djangorestframework-simplejwt==5.5.1` and its pinned dependency `PyJWT==2.15.1`. The selected SimpleJWT release declares compatibility with Django 5.2, DRF 3.16, and Python 3.13.
+- JWTs use the Django secret key for HS256 signing, `Bearer` headers, 10-minute access tokens, and 7-day refresh tokens. Refresh rotation and blacklist-on-rotation are enabled.
+- The blacklist app stores refresh-token records in its own outstanding-token table; tokens are not stored in profile fields. Logout blacklists a refresh token only when its signed user ID matches the authenticated account. Repeated logout of an already-blacklisted, unexpired token is idempotent.
+- Session authentication remains enabled for compatibility. Default permissions remain `IsAuthenticated`; public endpoints explicitly opt into `AllowAny`.
+- Registration and login are scoped to 5 requests/hour and 10 requests/minute, respectively. Refresh is scoped to 30 requests/minute. These limits use Django's configured cache; the default local-memory cache is process-local, so a shared cache is needed for coordinated throttling across multiple workers.
+- Registration runs atomically, normalizes email with the existing manager, invokes Django password validators, hashes passwords through `create_user()`, and creates the related profile. Registration input rejects unknown and privilege-bearing fields.
+- Current-user and profile responses use explicit safe fields. Profile updates allow only `display_name`, `locale`, `timezone`, and versioned `preferences`; email, identity, account state, staff, superuser, groups, and permissions are not writable.
+- No email verification or social login is implemented. No provider credentials or `.env` values are exposed.
+
+### Endpoints
+
+| Method | Endpoint | Access |
+| --- | --- | --- |
+| `GET` | `/api/v1/health/` | Public |
+| `POST` | `/api/v1/auth/register/` | Public, throttled |
+| `POST` | `/api/v1/auth/login/` | Public, throttled |
+| `POST` | `/api/v1/auth/token/refresh/` | Public, throttled |
+| `POST` | `/api/v1/auth/logout/` | Authenticated |
+| `GET` | `/api/v1/auth/me/` | Authenticated |
+| `GET`, `PATCH` | `/api/v1/accounts/profile/` | Authenticated, own profile only |
+
+### Migration and verification
+
+- No application model migration was created.
+- Applied the 12 `rest_framework_simplejwt.token_blacklist` migrations to `visionforge_ai` after inspecting their plan, dependencies, and generated SQL. The initial data migration operated on a newly created, empty outstanding-token table.
+- `manage.py check --database default`: passed.
+- `manage.py migrate --check --database default`: passed.
+- `manage.py makemigrations --check --dry-run`: passed with no changes.
+- `python -m pip check`: passed.
+- `manage.py test accounts.tests api.tests`: 27 tests passed.
+- `manage.py test accounts projects inference generation assets api`: **64 tests passed**.
+- The tests use the established rollback-only `DatabaseTestCase`; no separate test database was created. Final read-only checks confirmed the database is `visionforge_ai` and user, project, outstanding-token, and blacklisted-token row counts are all zero.
+- Health endpoint behavior is covered in the focused API tests.
+
+### Phase 3.1 files created or modified
+
+- Modified `requirements.txt`, `backend/config/settings.py`, `backend/api/urls.py`, `backend/accounts/services.py`, `backend/accounts/tests.py`, and `backend/accounts/views.py`.
+- Created `backend/accounts/serializers.py`, `backend/accounts/auth_urls.py`, and `backend/accounts/urls.py`.
+- Updated `docs/PROJECT_STATUS.md`.
+- No files were staged or committed.
+
+### Remaining limitations
+
+- Refresh tokens are stored by SimpleJWT's blacklist app for revocation; schedule Django's `flushexpiredtokens` management command to remove expired outstanding-token records.
+- Access tokens remain usable until their 10-minute expiry after logout; logout revokes the associated refresh token.
+- The default cache is process-local. Configure a shared cache before running multiple API workers if throttling must be coordinated across workers.
+- No email verification, password-reset flow, frontend token storage, or Phase 3.2 domain API has been implemented.
