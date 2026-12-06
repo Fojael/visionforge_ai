@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 import re
 import uuid
 from pathlib import PurePosixPath, PureWindowsPath
@@ -13,6 +14,25 @@ from common.models import (
     validate_json_object,
 )
 
+_ASSET_VERIFICATION_WRITE = ContextVar(
+    "_asset_verification_write",
+    default=False,
+)
+_ASSET_VERIFICATION_FIELDS = frozenset(
+    {
+        "file",
+        "original_filename",
+        "kind",
+        "size_bytes",
+        "claimed_mime_type",
+        "verified_mime_type",
+        "sha256",
+        "metadata",
+        "metadata_schema_version",
+        "verified_at",
+    }
+)
+
 
 def validate_verified_asset(asset, field_name="asset"):
     if asset.status != MediaAsset.Status.READY:
@@ -20,12 +40,28 @@ def validate_verified_asset(asset, field_name="asset"):
 
 
 class MediaAssetQuerySet(ProtectedWriteQuerySet):
-    protected_update_fields = frozenset(
-        {"project", "project_id", "uploaded_by", "uploaded_by_id"}
+    protected_update_fields = (
+        frozenset({"project", "project_id", "uploaded_by", "uploaded_by_id", "status"})
+        | _ASSET_VERIFICATION_FIELDS
     )
     protected_update_message = (
-        "Asset ownership and project links cannot be modified via bulk update."
+        "Asset ownership, lifecycle, content, and verification fields cannot be "
+        "modified via bulk update."
     )
+
+    def bulk_create(self, objs, *args, **kwargs):
+        update_conflicts = kwargs.get(
+            "update_conflicts",
+            args[2] if len(args) > 2 else False,
+        )
+        update_fields = kwargs.get(
+            "update_fields",
+            args[3] if len(args) > 3 else None,
+        )
+        if update_conflicts and update_fields:
+            if self.protected_update_fields.intersection(update_fields):
+                raise ValidationError(self.protected_update_message)
+        return super().bulk_create(objs, *args, **kwargs)
 
 
 class SceneAssetQuerySet(ProtectedWriteQuerySet):
@@ -175,6 +211,39 @@ class MediaAsset(UUIDTimestampedModel):
         ]
 
     def clean(self):
+        if not _ASSET_VERIFICATION_WRITE.get():
+            current = None
+            if self.pk and not self._state.adding:
+                current = type(self).objects.filter(pk=self.pk).values(
+                    "status",
+                    *_ASSET_VERIFICATION_FIELDS,
+                ).first()
+
+            if self.status == self.Status.READY and (
+                self._state.adding
+                or current is None
+                or current["status"] != self.Status.READY
+            ):
+                raise ValidationError(
+                    {"status": "Only the asset verification service can mark assets ready."}
+                )
+
+            if current is not None and current["status"] == self.Status.READY:
+                changed_fields = [
+                    field
+                    for field in _ASSET_VERIFICATION_FIELDS
+                    if (
+                        self.file.name
+                        if field == "file"
+                        else getattr(self, field)
+                    )
+                    != current[field]
+                ]
+                if changed_fields:
+                    raise ValidationError(
+                        "Verified asset content and metadata cannot be changed directly."
+                    )
+
         if self.project_id and self.uploaded_by_id:
             if self.uploaded_by_id != self.project.owner_id:
                 raise ValidationError(

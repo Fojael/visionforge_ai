@@ -1,4 +1,5 @@
 from datetime import timedelta
+import hashlib
 from unittest.mock import patch
 
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -74,24 +75,39 @@ class MediaAssetTests(DatabaseTestCase):
 
     def create_ready_asset(self, *, project=None, kind, origin, filename):
         project = project or self.project
-        return MediaAsset.objects.create(
-            project=project,
-            uploaded_by=self.owner if project == self.project else project.owner,
-            file=f"{project.pk}/test-{filename}",
-            original_filename=filename,
-            kind=kind,
-            origin=origin,
-            status=MediaAsset.Status.READY,
-            size_bytes=1,
-            verified_mime_type={
-                MediaAsset.Kind.IMAGE: "image/png",
-                MediaAsset.Kind.VIDEO: "video/mp4",
-                MediaAsset.Kind.AUDIO: "audio/wav",
-                MediaAsset.Kind.SUBTITLE: "text/vtt",
-            }[kind],
-            sha256="a" * 64,
-            verified_at=timezone.now(),
+        verified_mime_type = {
+            MediaAsset.Kind.IMAGE: "image/png",
+            MediaAsset.Kind.VIDEO: "video/mp4",
+            MediaAsset.Kind.AUDIO: "audio/wav",
+            MediaAsset.Kind.SUBTITLE: "text/vtt",
+        }[kind]
+        content = (
+            b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nTest\n"
+            if kind == MediaAsset.Kind.SUBTITLE
+            else b"test media content"
         )
+        asset = create_quarantined_upload(
+            project.pk,
+            project.owner,
+            SimpleUploadedFile(
+                filename,
+                content,
+                content_type=verified_mime_type,
+            ),
+            kind,
+        )
+        if kind == MediaAsset.Kind.SUBTITLE:
+            asset = inspect_quarantined_asset(asset.pk)
+        else:
+            with patch(
+                "assets.services._inspect_with_ffprobe",
+                return_value=(verified_mime_type, "a" * 64, {}),
+            ):
+                asset = inspect_quarantined_asset(asset.pk)
+        if asset.origin != origin:
+            asset.origin = origin
+            asset.save(update_fields=["origin", "updated_at"])
+        return asset
 
     def test_upload_is_quarantined_and_invalid_content_stays_quarantined(self):
         upload = SimpleUploadedFile(
@@ -114,6 +130,88 @@ class MediaAssetTests(DatabaseTestCase):
         asset.refresh_from_db()
         self.assertEqual(asset.status, MediaAsset.Status.QUARANTINED)
 
+    def test_verification_service_marks_valid_quarantined_asset_ready(self):
+        content = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nVerified caption\n"
+        asset = create_quarantined_upload(
+            self.project.pk,
+            self.owner,
+            SimpleUploadedFile(
+                "captions.vtt",
+                content,
+                content_type="text/vtt",
+            ),
+            MediaAsset.Kind.SUBTITLE,
+        )
+
+        verified = inspect_quarantined_asset(asset.pk)
+
+        self.assertEqual(verified.status, MediaAsset.Status.READY)
+        self.assertEqual(verified.verified_mime_type, "text/vtt")
+        self.assertEqual(verified.sha256, hashlib.sha256(content).hexdigest())
+        self.assertIsNotNone(verified.verified_at)
+
+    def test_verification_fields_cannot_be_changed_by_queryset_updates(self):
+        asset = create_quarantined_upload(
+            self.project.pk,
+            self.owner,
+            SimpleUploadedFile("reference.png", b"unverified", content_type="image/png"),
+            MediaAsset.Kind.IMAGE,
+        )
+
+        for update in (
+            {"status": MediaAsset.Status.READY},
+            {"verified_mime_type": "image/png"},
+            {"sha256": "a" * 64},
+            {"verified_at": timezone.now()},
+        ):
+            with self.subTest(update=update):
+                with self.assertRaises(ValidationError):
+                    MediaAsset.objects.filter(pk=asset.pk).update(**update)
+
+        asset.status = MediaAsset.Status.READY
+        with self.assertRaises(ValidationError):
+            MediaAsset.objects.bulk_update([asset], ["status"])
+
+        asset.status = MediaAsset.Status.QUARANTINED
+        with self.assertRaises(ValidationError):
+            MediaAsset.objects.bulk_create(
+                [asset],
+                update_conflicts=True,
+                update_fields=["status"],
+                unique_fields=["id"],
+            )
+
+    def test_model_save_cannot_mark_an_asset_ready_without_verification(self):
+        asset = create_quarantined_upload(
+            self.project.pk,
+            self.owner,
+            SimpleUploadedFile("reference.png", b"unverified", content_type="image/png"),
+            MediaAsset.Kind.IMAGE,
+        )
+        asset.status = MediaAsset.Status.READY
+        asset.verified_mime_type = "image/png"
+        asset.sha256 = "a" * 64
+        asset.verified_at = timezone.now()
+
+        with self.assertRaises(ValidationError):
+            asset.save()
+
+        asset.refresh_from_db()
+        self.assertEqual(asset.status, MediaAsset.Status.QUARANTINED)
+        with self.assertRaises(ValidationError):
+            MediaAsset.objects.create(
+                project=self.project,
+                uploaded_by=self.owner,
+                original_filename="direct.png",
+                kind=MediaAsset.Kind.IMAGE,
+                origin=MediaAsset.Origin.UPLOAD,
+                status=MediaAsset.Status.READY,
+                size_bytes=1,
+                verified_mime_type="image/png",
+                sha256="a" * 64,
+                verified_at=timezone.now(),
+            )
+
     def test_upload_and_asset_deletion_are_owner_scoped(self):
         upload = SimpleUploadedFile(
             "voice.wav",
@@ -130,6 +228,8 @@ class MediaAssetTests(DatabaseTestCase):
             request_asset_deletion(asset.pk, self.other_user)
 
         deletion = request_asset_deletion(asset.pk, self.owner)
+        asset.refresh_from_db()
+        self.assertEqual(asset.status, MediaAsset.Status.DELETION_PENDING)
         completed = process_asset_deletion(deletion.pk)
         asset.refresh_from_db()
 

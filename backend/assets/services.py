@@ -23,6 +23,7 @@ from .models import (
     MediaAsset,
     SceneAsset,
     SubtitleTrack,
+    _ASSET_VERIFICATION_WRITE,
     validate_verified_asset,
 )
 
@@ -353,16 +354,20 @@ def _mark_asset_verified(
     asset.metadata = metadata
     asset.status = MediaAsset.Status.READY
     asset.verified_at = timezone.now()
-    asset.save(
-        update_fields=[
-            "verified_mime_type",
-            "sha256",
-            "metadata",
-            "status",
-            "verified_at",
-            "updated_at",
-        ]
-    )
+    token = _ASSET_VERIFICATION_WRITE.set(True)
+    try:
+        asset.save(
+            update_fields=[
+                "verified_mime_type",
+                "sha256",
+                "metadata",
+                "status",
+                "verified_at",
+                "updated_at",
+            ]
+        )
+    finally:
+        _ASSET_VERIFICATION_WRITE.reset(token)
     return asset
 
 

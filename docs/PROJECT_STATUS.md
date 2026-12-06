@@ -286,3 +286,58 @@ All eight Phase 2.1 Database Audit findings are **fully resolved** within the Ph
 - Access tokens remain usable until their 10-minute expiry after logout; logout revokes the associated refresh token.
 - The default cache is process-local. Configure a shared cache before running multiple API workers if throttling must be coordinated across workers.
 - No email verification, password-reset flow, frontend token storage, or Phase 3.2 domain API has been implemented.
+
+## Phase 3.2 — Video Project CRUD APIs
+
+### Implemented endpoints
+
+| Method | Endpoint | Access |
+| --- | --- | --- |
+| `GET`, `POST` | `/api/v1/projects/` | Authenticated, owner-scoped |
+| `GET`, `PATCH`, `DELETE` | `/api/v1/projects/{uuid}/` | Authenticated, owner-scoped (`404` for non-owned/nonexistent/soft-deleted) |
+
+### Design and lifecycle safeguards
+
+- **Serializers:** `VideoProjectSerializer` exposes safe read-only fields (`id`, `title`, `slug`, `description`, `status`, `settings`, `created_at`, `updated_at`) without leaking `owner`, `deleted_at`, `retention_until`, or `settings_schema_version`. `VideoProjectWriteSerializer` uses `StrictProjectFieldsMixin` to restrict writable fields to `title`, `slug`, `description`, `status`, and `settings` (rejecting protected or unknown fields with HTTP `400`).
+- **Ownership & pagination:** `ProjectListCreateView` assigns `owner=request.user` server-side, filters `owner=request.user, deleted_at__isnull=True`, orders deterministically by `("-updated_at", "-created_at", "id")`, and paginates via `ProjectPagination` (`page_size=20`, `max_page_size=100`).
+- **Deletion:** `DELETE /api/v1/projects/{uuid}/` delegates to `projects.services.soft_delete_project()` inside `transaction.atomic()` with `select_for_update()`, returning `204 No Content` and preserving Phase 2 retention/purge workflows. `PUT` is not enabled (`405`).
+- **Model & migration status:** No models or migrations were modified.
+
+### Verification
+
+- `manage.py test projects.tests`: **15 tests passed**.
+- `manage.py test accounts projects inference generation assets api`: **75 tests passed**.
+- `manage.py check --database default`, `migrate --check --database default`, `makemigrations --check --dry-run`, and `pip check`: all passed.
+- Active database confirmed as `visionforge_ai`; `users = 0`, `projects = 0`.
+
+## Phase 3.4 — Prompt Revision APIs
+
+### Implemented endpoints
+
+| Method | Endpoint | Access |
+| --- | --- | --- |
+| `GET`, `POST` | `/api/v1/scenes/{scene_uuid}/prompts/` | Authenticated, owner-scoped |
+| `GET` | `/api/v1/prompts/{prompt_uuid}/` | Authenticated, owner-scoped |
+
+No current-prompt endpoint is implemented because `PromptRevision` has no unambiguous current-revision pointer or flag. A current revision must not be inferred from arbitrary ordering.
+
+### Design and safeguards
+
+- `PromptRevision` remains the immutable revision model. It is owned through `project` and optionally linked to `scene`; revisions are positive integers.
+- `create_prompt_revision()` remains the creation service. It locks the project, rejects deleted projects and mismatched scenes, assigns the next revision server-side, and preserves the database unique constraint `(project, scene, revision)`.
+- Prompt API write serializers explicitly allow `positive_text`, `negative_text`, and `parameters` only. `parameters_schema_version`, revision, IDs, ownership, timestamps, project, and scene fields are read-only or rejected.
+- Existing `validate_prompt_parameters()` logic is reused for version 1 parameters.
+- Scene ownership and soft-deleted project checks are enforced before creation and retrieval.
+- Creation also rejects archived projects and storyboards that are not `DRAFT`; retrieval remains read-only for historical revisions.
+- No PATCH or DELETE route is exposed for either revision collections or individual revisions. Existing ORM/queryset/database trigger immutability remains effective.
+- There is no model or migration change in this checkpoint.
+
+### Verification
+
+- Focused `projects.tests.PromptRevisionAPITests`: **5 tests passed**.
+- Full backend suite: **83 tests passed**.
+- `manage.py check --database default`: passed.
+- `manage.py migrate --check --database default`: passed.
+- `manage.py makemigrations --check --dry-run`: passed with no pending model changes.
+- `pip check`: passed.
+- Active database: `visionforge_ai`; read-only counts: `users = 0`, `projects = 0`, `prompt revisions = 0`.

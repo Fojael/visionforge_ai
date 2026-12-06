@@ -105,6 +105,7 @@ class AuthenticationAPITestMixin:
     def setUp(self):
         super().setUp()
         cache.clear()
+        self.addCleanup(cache.clear)
         self.client = APIClient()
 
 
@@ -310,6 +311,41 @@ class TokenManagementAPITests(AuthenticationAPITestMixin, DatabaseTestCase):
             {"detail": "Invalid or expired refresh token."},
         )
 
+    def test_refresh_rejects_expired_refresh_token(self):
+        expired_refresh = RefreshToken.for_user(self.user)
+        expired_refresh.set_exp(lifetime=timedelta(seconds=-1))
+
+        response = self.client.post(
+            "/api/v1/auth/token/refresh/",
+            {"refresh": str(expired_refresh)},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            response.data,
+            {"detail": "Invalid or expired refresh token."},
+        )
+        self.assertNotIn("access", response.data)
+        self.assertNotIn("refresh", response.data)
+
+    def test_refresh_rejects_access_token_substitution(self):
+        access_token = AccessToken.for_user(self.user)
+
+        response = self.client.post(
+            "/api/v1/auth/token/refresh/",
+            {"refresh": str(access_token)},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            response.data,
+            {"detail": "Invalid or expired refresh token."},
+        )
+        self.assertNotIn("access", response.data)
+        self.assertNotIn("refresh", response.data)
+
     def test_logout_is_owner_scoped_and_safe_to_repeat(self):
         refresh = RefreshToken.for_user(self.user)
         raw_token = str(refresh)
@@ -477,6 +513,20 @@ class CurrentUserAndProfileAPITests(AuthenticationAPITestMixin, DatabaseTestCase
         self.assertEqual(response.status_code, 400)
         self.assertIn("timezone", response.data)
 
+    def test_profile_endpoint_rejects_unexpected_nested_preferences(self):
+        response = self.client.patch(
+            "/api/v1/accounts/profile/",
+            {"preferences": {"unexpected": True}},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("preferences", response.data)
+        self.assertNotIn("Traceback", str(response.data))
+        profile = UserProfile.objects.get(user=self.user)
+        self.assertEqual(profile.preferences, {})
+        self.assertEqual(profile.display_name, "Original name")
+
 
 class LoginThrottleAPITests(AuthenticationAPITestMixin, DatabaseTestCase):
     def test_login_is_rate_limited(self):
@@ -497,3 +547,45 @@ class LoginThrottleAPITests(AuthenticationAPITestMixin, DatabaseTestCase):
 
         self.assertEqual(first_response.status_code, 401)
         self.assertEqual(second_response.status_code, 429)
+
+    def test_registration_is_rate_limited_at_configured_rate(self):
+        payload = {"email": "throttle-register@example.com", "password": "123"}
+        statuses = [
+            self.client.post(
+                "/api/v1/auth/register/",
+                payload,
+                format="json",
+            ).status_code
+            for _ in range(5)
+        ]
+        sixth_response = self.client.post(
+            "/api/v1/auth/register/",
+            payload,
+            format="json",
+        )
+
+        self.assertEqual(statuses, [400] * 5)
+        self.assertEqual(sixth_response.status_code, 429)
+        self.assertIn("detail", sixth_response.data)
+        self.assertFalse(
+            User.objects.filter(email="throttle-register@example.com").exists()
+        )
+
+    def test_refresh_is_rate_limited_at_configured_rate(self):
+        statuses = [
+            self.client.post(
+                "/api/v1/auth/token/refresh/",
+                {"refresh": "not-a-token"},
+                format="json",
+            ).status_code
+            for _ in range(30)
+        ]
+        thirty_first_response = self.client.post(
+            "/api/v1/auth/token/refresh/",
+            {"refresh": "not-a-token"},
+            format="json",
+        )
+
+        self.assertEqual(statuses, [401] * 30)
+        self.assertEqual(thirty_first_response.status_code, 429)
+        self.assertIn("detail", thirty_first_response.data)
