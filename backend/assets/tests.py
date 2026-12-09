@@ -1,10 +1,18 @@
 from datetime import timedelta
 import hashlib
+from io import StringIO
+import os
+from pathlib import Path
+import tempfile
+import time
 from unittest.mock import patch
 
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.files.base import ContentFile
 from django.core.files.storage import storages
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import CommandError, call_command
+from django.db import transaction
 from django.test import override_settings
 from django.utils import timezone
 
@@ -26,14 +34,20 @@ from .models import (
     SubtitleTrack,
 )
 from .services import (
+    UploadTransactionBoundaryError,
     attach_scene_asset,
     attach_subtitle_sidecar,
-    create_quarantined_upload,
+    _cleanup_failed_upload,
+    create_quarantined_upload as _create_quarantined_upload,
     inspect_quarantined_asset,
     process_asset_deletion,
     process_due_asset_deletions,
     purge_expired_project,
     request_asset_deletion,
+)
+from assets.management.commands.cleanup_orphaned_uploads import (
+    _is_managed_filename,
+    _is_project_directory,
 )
 from projects.services import soft_delete_project
 
@@ -73,6 +87,37 @@ class MediaAssetTests(DatabaseTestCase):
             title="Asset scene",
         )
 
+    def create_upload(self, *args, **kwargs):
+        # The rollback-only test harness holds an outer transaction open.
+        with patch("assets.services._assert_upload_transaction_boundary"):
+            return _create_quarantined_upload(*args, **kwargs)
+
+    def filesystem_storage_settings(self, location):
+        return override_settings(
+            STORAGES={
+                "default": {
+                    "BACKEND": "django.core.files.storage.FileSystemStorage",
+                    "OPTIONS": {"location": str(location)},
+                },
+                "staticfiles": {
+                    "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
+                },
+            }
+        )
+
+    def run_orphan_cleanup(self, **options):
+        output = StringIO()
+        call_command("cleanup_orphaned_uploads", stdout=output, **options)
+        return output.getvalue()
+
+    def create_orphan_file(self, storage, stem="a" * 32):
+        storage_key = f"{self.project.pk}/{stem}.png"
+        actual_key = storage.save(storage_key, ContentFile(b"orphan"))
+        path = Path(storage.path(actual_key))
+        old_time = time.time() - 48 * 60 * 60
+        os.utime(path, (old_time, old_time))
+        return actual_key
+
     def create_ready_asset(self, *, project=None, kind, origin, filename):
         project = project or self.project
         verified_mime_type = {
@@ -86,7 +131,7 @@ class MediaAssetTests(DatabaseTestCase):
             if kind == MediaAsset.Kind.SUBTITLE
             else b"test media content"
         )
-        asset = create_quarantined_upload(
+        asset = self.create_upload(
             project.pk,
             project.owner,
             SimpleUploadedFile(
@@ -115,7 +160,7 @@ class MediaAssetTests(DatabaseTestCase):
             b"not an image",
             content_type="image/png",
         )
-        asset = create_quarantined_upload(
+        asset = self.create_upload(
             self.project.pk,
             self.owner,
             upload,
@@ -132,7 +177,7 @@ class MediaAssetTests(DatabaseTestCase):
 
     def test_verification_service_marks_valid_quarantined_asset_ready(self):
         content = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nVerified caption\n"
-        asset = create_quarantined_upload(
+        asset = self.create_upload(
             self.project.pk,
             self.owner,
             SimpleUploadedFile(
@@ -151,7 +196,7 @@ class MediaAssetTests(DatabaseTestCase):
         self.assertIsNotNone(verified.verified_at)
 
     def test_verification_fields_cannot_be_changed_by_queryset_updates(self):
-        asset = create_quarantined_upload(
+        asset = self.create_upload(
             self.project.pk,
             self.owner,
             SimpleUploadedFile("reference.png", b"unverified", content_type="image/png"),
@@ -182,7 +227,7 @@ class MediaAssetTests(DatabaseTestCase):
             )
 
     def test_model_save_cannot_mark_an_asset_ready_without_verification(self):
-        asset = create_quarantined_upload(
+        asset = self.create_upload(
             self.project.pk,
             self.owner,
             SimpleUploadedFile("reference.png", b"unverified", content_type="image/png"),
@@ -218,7 +263,7 @@ class MediaAssetTests(DatabaseTestCase):
             b"not a wav file",
             content_type="audio/wav",
         )
-        asset = create_quarantined_upload(
+        asset = self.create_upload(
             self.project.pk,
             self.owner,
             upload,
@@ -263,7 +308,7 @@ class MediaAssetTests(DatabaseTestCase):
             b"quarantined data",
             content_type="image/png",
         )
-        asset = create_quarantined_upload(
+        asset = self.create_upload(
             self.project.pk,
             self.owner,
             upload,
@@ -428,31 +473,308 @@ class MediaAssetTests(DatabaseTestCase):
         soft_delete_project(self.project.pk, self.owner)
         upload = SimpleUploadedFile("ref.png", b"data", content_type="image/png")
         with self.assertRaises(ValidationError):
-            create_quarantined_upload(
+            self.create_upload(
                 self.project.pk,
                 self.owner,
                 upload,
                 MediaAsset.Kind.IMAGE,
             )
 
-        # Simulate failure during MediaAsset.save() so no untracked file remains
+    def test_successful_upload_uses_the_generated_project_scoped_storage_key(self):
         active_project = VideoProject.objects.create(
             owner=self.owner,
-            title="Active upload cleanup",
-            slug="active-upload-cleanup",
+            title="Generated storage key",
+            slug="generated-storage-key",
         )
         storage = storages["default"]
-        upload2 = SimpleUploadedFile("ref2.png", b"data", content_type="image/png")
-        with patch.object(MediaAsset, "save", side_effect=RuntimeError("db failure")):
-            with self.assertRaises(RuntimeError):
-                create_quarantined_upload(
-                    active_project.pk,
+        asset = self.create_upload(
+            active_project.pk,
+            self.owner,
+            SimpleUploadedFile("reference.png", b"data", content_type="image/png"),
+            MediaAsset.Kind.IMAGE,
+        )
+
+        self.assertRegex(
+            asset.file.name,
+            rf"^{active_project.pk}/[0-9a-f]{{32}}\.png$",
+        )
+        self.assertTrue(storage.exists(asset.file.name))
+
+    def test_upload_rejects_nested_transaction_before_storage_write(self):
+        storage = storages["default"]
+        with patch.object(storage, "save") as storage_save:
+            with transaction.atomic(using="default"):
+                with self.assertRaises(UploadTransactionBoundaryError):
+                    _create_quarantined_upload(
+                        self.project.pk,
+                        self.owner,
+                        SimpleUploadedFile(
+                            "reference.png",
+                            b"data",
+                            content_type="image/png",
+                        ),
+                        MediaAsset.Kind.IMAGE,
+                    )
+
+        storage_save.assert_not_called()
+
+    def test_database_save_failure_cleans_the_actual_storage_key(self):
+        project = VideoProject.objects.create(
+            owner=self.owner,
+            title="Failed persistence",
+            slug="failed-persistence",
+        )
+        storage = storages["default"]
+        saved = []
+        original_save = MediaAsset.save
+        requested_key = f"{project.pk}/collision.png"
+        storage.save(requested_key, ContentFile(b"pre-existing"))
+
+        def save_then_fail(asset, *args, **kwargs):
+            original_save(asset, *args, **kwargs)
+            saved.append((asset, asset.file.name))
+            raise RuntimeError("persistence failed")
+
+        with (
+            patch.object(
+                MediaAsset._meta.get_field("file"),
+                "upload_to",
+                return_value=requested_key,
+            ),
+            patch.object(MediaAsset, "save", new=save_then_fail),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "persistence failed"):
+                self.create_upload(
+                    project.pk,
                     self.owner,
-                    upload2,
+                    SimpleUploadedFile("reference.png", b"data", content_type="image/png"),
                     MediaAsset.Kind.IMAGE,
                 )
-        _, files = storage.listdir(str(active_project.pk)) if storage.exists(str(active_project.pk)) else ([], [])
-        self.assertEqual(files, [])
+
+        asset, storage_key = saved[0]
+        self.assertNotEqual(storage_key, requested_key)
+        self.assertFalse(storage.exists(storage_key))
+        with storage.open(requested_key, "rb") as stored_file:
+            self.assertEqual(stored_file.read(), b"pre-existing")
+        self.assertFalse(MediaAsset.objects.filter(pk=asset.pk).exists())
+        _cleanup_failed_upload(asset, storage_key)
+        _cleanup_failed_upload(asset, storage_key)
+
+    def test_cleanup_failure_is_logged_without_replacing_persistence_error(self):
+        project = VideoProject.objects.create(
+            owner=self.owner,
+            title="Failed cleanup",
+            slug="failed-cleanup",
+        )
+        storage = storages["default"]
+        original_save = MediaAsset.save
+
+        def save_then_fail(asset, *args, **kwargs):
+            original_save(asset, *args, **kwargs)
+            raise RuntimeError("persistence failed")
+
+        with (
+            patch.object(MediaAsset, "save", new=save_then_fail),
+            patch.object(storage, "delete", side_effect=OSError("private path")),
+            self.assertLogs("assets.services", level="ERROR") as captured_logs,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "persistence failed"):
+                self.create_upload(
+                    project.pk,
+                    self.owner,
+                    SimpleUploadedFile("reference.png", b"data", content_type="image/png"),
+                    MediaAsset.Kind.IMAGE,
+                )
+
+        self.assertTrue(
+            any("error_type=OSError" in entry for entry in captured_logs.output)
+        )
+        self.assertNotIn("private path", "\n".join(captured_logs.output))
+        self.assertEqual(MediaAsset.objects.filter(project=project).count(), 0)
+
+    def test_cleanup_does_not_delete_a_client_named_unrelated_file(self):
+        project = VideoProject.objects.create(
+            owner=self.owner,
+            title="Unrelated file",
+            slug="unrelated-file",
+        )
+        storage = storages["default"]
+        storage_key = storage.save("reference.png", ContentFile(b"unrelated"))
+        upload = SimpleUploadedFile(
+            "reference.png",
+            b"uploaded",
+            content_type="image/png",
+        )
+
+        with patch.object(
+            MediaAsset,
+            "full_clean",
+            side_effect=RuntimeError("validation failed"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "validation failed"):
+                self.create_upload(
+                    project.pk,
+                    self.owner,
+                    upload,
+                    MediaAsset.Kind.IMAGE,
+                )
+
+        with storage.open(storage_key, "rb") as stored_file:
+            self.assertEqual(stored_file.read(), b"unrelated")
+
+    def test_cleanup_skips_a_key_referenced_by_a_persisted_asset(self):
+        asset = self.create_upload(
+            self.project.pk,
+            self.owner,
+            SimpleUploadedFile("reference.png", b"data", content_type="image/png"),
+            MediaAsset.Kind.IMAGE,
+        )
+        storage_key = asset.file.name
+
+        with self.assertLogs("assets.services", level="WARNING"):
+            _cleanup_failed_upload(asset, storage_key)
+
+        self.assertTrue(asset.file.storage.exists(storage_key))
+
+    def test_orphan_cleanup_dry_run_reports_without_deleting(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with self.filesystem_storage_settings(temp_dir):
+                storage = storages["default"]
+                storage_key = self.create_orphan_file(storage)
+
+                output = self.run_orphan_cleanup(grace_hours=24)
+
+                self.assertIn("mode=dry-run", output)
+                self.assertIn("scanned=1", output)
+                self.assertIn("orphaned=1", output)
+                self.assertIn("deleted=0", output)
+                self.assertTrue(storage.exists(storage_key))
+
+    def test_orphan_cleanup_never_deletes_referenced_files(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with self.filesystem_storage_settings(temp_dir):
+                storage = storages["default"]
+                storage_key = self.create_orphan_file(storage)
+                MediaAsset.objects.create(
+                    project=self.project,
+                    uploaded_by=self.owner,
+                    file=storage_key,
+                    original_filename="reference.png",
+                    kind=MediaAsset.Kind.IMAGE,
+                    origin=MediaAsset.Origin.UPLOAD,
+                    size_bytes=6,
+                )
+
+                output = self.run_orphan_cleanup(grace_hours=24, delete=True)
+
+                self.assertIn("referenced=1", output)
+                self.assertIn("deleted=0", output)
+                self.assertTrue(storage.exists(storage_key))
+
+    def test_orphan_cleanup_preserves_recent_unreferenced_files(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with self.filesystem_storage_settings(temp_dir):
+                storage = storages["default"]
+                storage_key = storage.save(
+                    f"{self.project.pk}/{'b' * 32}.png",
+                    ContentFile(b"recent"),
+                )
+
+                output = self.run_orphan_cleanup(grace_hours=24, delete=True)
+
+                self.assertIn("recent=1", output)
+                self.assertIn("deleted=0", output)
+                self.assertTrue(storage.exists(storage_key))
+
+    def test_orphan_cleanup_deletes_only_when_requested_and_is_repeatable(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with self.filesystem_storage_settings(temp_dir):
+                storage = storages["default"]
+                storage_key = self.create_orphan_file(storage)
+
+                dry_run = self.run_orphan_cleanup(grace_hours=24)
+                self.assertIn("orphaned=1", dry_run)
+                self.assertTrue(storage.exists(storage_key))
+
+                deletion = self.run_orphan_cleanup(grace_hours=24, delete=True)
+                self.assertIn("deleted=1", deletion)
+                self.assertFalse(storage.exists(storage_key))
+
+                repeated = self.run_orphan_cleanup(grace_hours=24, delete=True)
+                self.assertIn("scanned=0", repeated)
+                self.assertIn("failed=0", repeated)
+
+    def test_orphan_cleanup_handles_missing_files_without_failure(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with self.filesystem_storage_settings(temp_dir):
+                missing_key = f"{self.project.pk}/{'c' * 32}.png"
+                MediaAsset.objects.create(
+                    project=self.project,
+                    uploaded_by=self.owner,
+                    file=missing_key,
+                    original_filename="missing.png",
+                    kind=MediaAsset.Kind.IMAGE,
+                    origin=MediaAsset.Origin.UPLOAD,
+                    size_bytes=1,
+                )
+
+                output = self.run_orphan_cleanup(grace_hours=24, delete=True)
+
+                self.assertIn("scanned=0", output)
+                self.assertIn("failed=0", output)
+
+    def test_orphan_cleanup_does_not_follow_symlinks_or_paths_outside_root(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            media_root = temp_root / "media"
+            outside_file = temp_root / "outside.png"
+            outside_file.write_bytes(b"keep")
+            with self.filesystem_storage_settings(media_root):
+                storage = storages["default"]
+                project_path = Path(storage.path(f"{self.project.pk}/placeholder.png")).parent
+                project_path.mkdir(parents=True, exist_ok=True)
+                file_link = project_path / f"{'d' * 32}.png"
+                outside_directory = temp_root / "outside"
+                outside_directory.mkdir()
+                (outside_directory / f"{'e' * 32}.png").write_bytes(b"keep")
+                project_link = media_root / str(self.other_user.pk)
+                try:
+                    file_link.symlink_to(outside_file)
+                    project_link.symlink_to(outside_directory, target_is_directory=True)
+                except OSError as error:
+                    self.skipTest(f"Symlink creation is unavailable: {error}")
+                old_time = time.time() - 48 * 60 * 60
+                os.utime(outside_file, (old_time, old_time))
+
+                output = self.run_orphan_cleanup(grace_hours=24, delete=True)
+
+                self.assertIn("deleted=0", output)
+                self.assertTrue(outside_file.exists())
+                self.assertTrue(file_link.is_symlink())
+                self.assertTrue((outside_directory / f"{'e' * 32}.png").exists())
+
+    def test_orphan_cleanup_rejects_unsupported_storage(self):
+        with self.assertRaises(CommandError):
+            self.run_orphan_cleanup(grace_hours=24)
+
+    def test_orphan_cleanup_rejects_traversal_shaped_paths(self):
+        self.assertFalse(_is_project_directory(".."))
+        self.assertFalse(_is_project_directory("../outside"))
+        self.assertFalse(_is_managed_filename(r"..\..\outside.png"))
+        self.assertFalse(_is_managed_filename("../outside.png"))
+
+    def test_orphan_cleanup_reports_storage_delete_failures(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with self.filesystem_storage_settings(temp_dir):
+                storage = storages["default"]
+                storage_key = self.create_orphan_file(storage)
+                with patch.object(storage, "delete", side_effect=OSError("denied")):
+                    output = self.run_orphan_cleanup(grace_hours=24, delete=True)
+
+                self.assertIn("orphaned=1", output)
+                self.assertIn("deleted=0", output)
+                self.assertIn("failed=1", output)
+                self.assertTrue(storage.exists(storage_key))
 
     def test_unverified_media_rejected_across_all_media_relationships(self):
         prompt = PromptRevision.objects.create(
@@ -618,7 +940,7 @@ class MediaAssetTests(DatabaseTestCase):
 
     def test_retry_safe_media_deletion_handles_missing_files_and_failures(self):
         upload = SimpleUploadedFile("clip.wav", b"audio bytes", content_type="audio/wav")
-        asset = create_quarantined_upload(
+        asset = self.create_upload(
             self.project.pk,
             self.owner,
             upload,

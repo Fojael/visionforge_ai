@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import re
 import shutil
 import subprocess
@@ -10,7 +11,7 @@ from pathlib import Path, PurePosixPath
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.storage import storages
-from django.db import transaction
+from django.db import connections, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -26,6 +27,23 @@ from .models import (
     _ASSET_VERIFICATION_WRITE,
     validate_verified_asset,
 )
+
+
+logger = logging.getLogger(__name__)
+
+UPLOAD_DB_ALIAS = "default"
+
+
+class UploadTransactionBoundaryError(RuntimeError):
+    """Raised when an upload starts inside a caller-owned database transaction."""
+
+
+def _assert_upload_transaction_boundary():
+    if connections[UPLOAD_DB_ALIAS].in_atomic_block:
+        raise UploadTransactionBoundaryError(
+            "create_quarantined_upload() must be called outside an existing "
+            "atomic transaction."
+        )
 
 
 VERIFIED_MIME_TYPES = {
@@ -48,51 +66,106 @@ VERIFIED_MIME_TYPES = {
 }
 
 
-@transaction.atomic
 def create_quarantined_upload(project_id, actor, uploaded_file, kind):
-    project = VideoProject.objects.select_for_update().get(pk=project_id)
-    if project.owner_id != actor.pk:
-        raise PermissionDenied("You do not own this project.")
-    now = timezone.now()
-    if project.deleted_at is not None or (
-        project.retention_until is not None and project.retention_until <= now
-    ):
-        raise ValidationError(
-            "Uploads are not allowed for deleted or expired projects."
-        )
-    if kind not in VERIFIED_MIME_TYPES:
-        raise ValidationError({"kind": "Unsupported media type."})
-
-    size_bytes = getattr(uploaded_file, "size", 0)
-    if not size_bytes or size_bytes > settings.VISIONFORGE_MAX_ASSET_BYTES:
-        raise ValidationError({"file": "Upload is empty or exceeds the size limit."})
-    raw_name = str(getattr(uploaded_file, "name", "")).replace("\\", "/")
-    filename = raw_name.rsplit("/", 1)[-1].strip()[:255]
-    if not filename or any(ord(char) < 32 for char in filename):
-        raise ValidationError({"file": "Invalid uploaded filename."})
-    uploaded_file.name = filename
-
-    asset = MediaAsset(
-        project=project,
-        uploaded_by=actor,
-        file=uploaded_file,
-        original_filename=filename[:255],
-        kind=kind,
-        origin=MediaAsset.Origin.UPLOAD,
-        status=MediaAsset.Status.QUARANTINED,
-        size_bytes=size_bytes,
-        claimed_mime_type=getattr(uploaded_file, "content_type", "")[:120],
-    )
+    _assert_upload_transaction_boundary()
+    asset = None
+    storage_key = None
+    storage_write_started = False
     try:
-        asset.save()
-    except Exception:
-        if asset.file and asset.file.name:
-            try:
-                asset.file.storage.delete(asset.file.name)
-            except Exception:
-                pass
+        with transaction.atomic(using=UPLOAD_DB_ALIAS):
+            project = (
+                VideoProject.objects.using(UPLOAD_DB_ALIAS)
+                .select_for_update()
+                .get(pk=project_id)
+            )
+            if project.owner_id != actor.pk:
+                raise PermissionDenied("You do not own this project.")
+            now = timezone.now()
+            if project.deleted_at is not None or (
+                project.retention_until is not None and project.retention_until <= now
+            ):
+                raise ValidationError(
+                    "Uploads are not allowed for deleted or expired projects."
+                )
+            if kind not in VERIFIED_MIME_TYPES:
+                raise ValidationError({"kind": "Unsupported media type."})
+
+            size_bytes = getattr(uploaded_file, "size", 0)
+            if not size_bytes or size_bytes > settings.VISIONFORGE_MAX_ASSET_BYTES:
+                raise ValidationError(
+                    {"file": "Upload is empty or exceeds the size limit."}
+                )
+            raw_name = str(getattr(uploaded_file, "name", "")).replace("\\", "/")
+            filename = raw_name.rsplit("/", 1)[-1].strip()[:255]
+            if not filename or any(ord(char) < 32 for char in filename):
+                raise ValidationError({"file": "Invalid uploaded filename."})
+            uploaded_file.name = filename
+
+            asset = MediaAsset(
+                project=project,
+                uploaded_by=actor,
+                file=uploaded_file,
+                original_filename=filename[:255],
+                kind=kind,
+                origin=MediaAsset.Origin.UPLOAD,
+                status=MediaAsset.Status.QUARANTINED,
+                size_bytes=size_bytes,
+                claimed_mime_type=getattr(uploaded_file, "content_type", "")[:120],
+            )
+            asset.full_clean()
+            storage_write_started = True
+            asset.file.save(filename, uploaded_file, save=False)
+            storage_key = asset.file.name
+            asset.save(using=UPLOAD_DB_ALIAS)
+        return asset
+    except Exception as error:
+        if asset is not None and storage_key:
+            _cleanup_failed_upload(asset, storage_key)
+        elif storage_write_started:
+            logger.error(
+                "Could not safely clean up a failed media upload because storage "
+                "did not return its key (asset_id=%s, error_type=%s).",
+                asset.pk if asset is not None else "unknown",
+                type(error).__name__,
+            )
         raise
-    return asset
+
+
+def _cleanup_failed_upload(asset, storage_key):
+    try:
+        if (
+            MediaAsset.objects.using(UPLOAD_DB_ALIAS)
+            .filter(file=storage_key)
+            .exists()
+        ):
+            logger.warning(
+                "Skipped failed-upload cleanup because a media asset references "
+                "the storage key (asset_id=%s).",
+                asset.pk,
+            )
+            return
+    except Exception as error:
+        logger.error(
+            "Skipped failed-upload cleanup because persistence could not be "
+            "checked (asset_id=%s, error_type=%s).",
+            asset.pk,
+            type(error).__name__,
+        )
+        return
+
+    storage = asset.file.storage
+    try:
+        if storage.exists(storage_key):
+            storage.delete(storage_key)
+            if storage.exists(storage_key):
+                raise OSError("Storage backend did not remove the uploaded file.")
+    except Exception as error:
+        logger.error(
+            "Failed to clean up an unpersisted media upload "
+            "(asset_id=%s, error_type=%s).",
+            asset.pk,
+            type(error).__name__,
+        )
 
 
 @transaction.atomic
