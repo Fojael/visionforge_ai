@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import time
+import uuid
 from unittest.mock import patch
 
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -15,6 +16,7 @@ from django.core.management import CommandError, call_command
 from django.db import transaction
 from django.test import override_settings
 from django.utils import timezone
+from rest_framework.test import APIClient
 
 from accounts.models import User
 from common.testing import DatabaseTestCase
@@ -971,3 +973,265 @@ class MediaAssetTests(DatabaseTestCase):
         # 3. Repeated call on COMPLETED request is idempotent
         again = process_asset_deletion(deletion.pk)
         self.assertEqual(again.status, AssetDeletionRequest.Status.COMPLETED)
+
+
+class MediaAssetMetadataAPITests(DatabaseTestCase):
+    def setUp(self):
+        super().setUp()
+        self._storage_settings = override_settings(STORAGES=IN_MEMORY_STORAGES)
+        self._storage_settings.enable()
+        self.addCleanup(self._storage_settings.disable)
+        self.owner = User.objects.create_user(
+            "asset-api@example.com",
+            "Password-123!",
+        )
+        self.other_user = User.objects.create_user(
+            "other-asset-api@example.com",
+            "Password-123!",
+        )
+        self.project = VideoProject.objects.create(
+            owner=self.owner,
+            title="Asset API project",
+            slug="asset-api-project",
+        )
+
+    def create_metadata_asset(
+        self,
+        *,
+        project=None,
+        kind=MediaAsset.Kind.IMAGE,
+        status=MediaAsset.Status.QUARANTINED,
+        asset_id=None,
+    ):
+        project = project or self.project
+        extension = {
+            MediaAsset.Kind.IMAGE: ".png",
+            MediaAsset.Kind.VIDEO: ".mp4",
+            MediaAsset.Kind.AUDIO: ".wav",
+            MediaAsset.Kind.SUBTITLE: ".vtt",
+        }[kind]
+        asset = MediaAsset(
+            project=project,
+            uploaded_by=project.owner,
+            original_filename=f"private-source{extension}",
+            kind=kind,
+            origin=MediaAsset.Origin.UPLOAD,
+            status=status,
+            size_bytes=128,
+            claimed_mime_type="application/x-private-claim",
+            sha256="a" * 64,
+            metadata={"internal": "private-value"},
+        )
+        if asset_id is not None:
+            asset.pk = asset_id
+        asset.save()
+        return asset
+
+    def authenticated_client(self, user=None):
+        client = APIClient()
+        if user is not None:
+            client.force_authenticate(user=user)
+        return client
+
+    def test_empty_list_and_anonymous_requests(self):
+        path = f"/api/v1/projects/{self.project.pk}/assets/"
+        response = self.authenticated_client(self.owner).get(path)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["count"], 0)
+        self.assertEqual(response.data["results"], [])
+        self.assertEqual(APIClient().get(path).status_code, 401)
+        self.assertEqual(
+            APIClient().get(f"/api/v1/assets/{uuid.uuid4()}/").status_code,
+            401,
+        )
+
+    def test_project_list_is_owner_scoped_and_hides_foreign_projects(self):
+        own_asset = self.create_metadata_asset()
+        foreign_project = VideoProject.objects.create(
+            owner=self.other_user,
+            title="Foreign asset project",
+            slug="foreign-asset-project",
+        )
+        self.create_metadata_asset(project=foreign_project)
+        client = self.authenticated_client(self.owner)
+
+        response = client.get(f"/api/v1/projects/{self.project.pk}/assets/")
+        foreign_project_response = client.get(
+            f"/api/v1/projects/{foreign_project.pk}/assets/"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [item["id"] for item in response.data["results"]],
+            [str(own_asset.pk)],
+        )
+        self.assertEqual(foreign_project_response.status_code, 404)
+
+    def test_detail_is_owner_scoped_and_soft_deleted_assets_are_hidden(self):
+        foreign_project = VideoProject.objects.create(
+            owner=self.other_user,
+            title="Foreign detail project",
+            slug="foreign-detail-project",
+        )
+        foreign_asset = self.create_metadata_asset(project=foreign_project)
+        hidden_project = VideoProject.objects.create(
+            owner=self.owner,
+            title="Soft deleted asset project",
+            slug="soft-deleted-asset-project",
+        )
+        hidden_asset = self.create_metadata_asset(project=hidden_project)
+        soft_delete_project(hidden_project.pk, self.owner)
+        client = self.authenticated_client(self.owner)
+
+        self.assertEqual(
+            client.get(f"/api/v1/assets/{foreign_asset.pk}/").status_code,
+            404,
+        )
+        self.assertEqual(
+            client.get(f"/api/v1/assets/{hidden_asset.pk}/").status_code,
+            404,
+        )
+        self.assertEqual(
+            client.get(f"/api/v1/projects/{hidden_project.pk}/assets/").status_code,
+            404,
+        )
+
+    def test_default_and_maximum_page_sizes_and_deterministic_ordering(self):
+        assets = [
+            MediaAsset(
+                id=uuid.UUID(int=index),
+                project=self.project,
+                uploaded_by=self.owner,
+                original_filename=f"asset-{index}.png",
+                kind=MediaAsset.Kind.IMAGE,
+                origin=MediaAsset.Origin.UPLOAD,
+                status=MediaAsset.Status.QUARANTINED,
+                size_bytes=1,
+            )
+            for index in range(1, 106)
+        ]
+        MediaAsset.objects.bulk_create(assets)
+        shared_created_at = timezone.now()
+        MediaAsset.objects.filter(project=self.project).update(
+            created_at=shared_created_at
+        )
+        client = self.authenticated_client(self.owner)
+        path = f"/api/v1/projects/{self.project.pk}/assets/"
+
+        default_page = client.get(path)
+        oversized_page = client.get(path, {"page_size": 1000})
+
+        self.assertEqual(default_page.status_code, 200)
+        self.assertEqual(default_page.data["count"], 105)
+        self.assertEqual(len(default_page.data["results"]), 20)
+        self.assertEqual(
+            [item["id"] for item in default_page.data["results"]],
+            [str(uuid.UUID(int=index)) for index in range(1, 21)],
+        )
+        self.assertEqual(oversized_page.status_code, 200)
+        self.assertEqual(len(oversized_page.data["results"]), 100)
+
+    def test_valid_and_invalid_kind_and_status_filters(self):
+        image = self.create_metadata_asset()
+        rejected_video = self.create_metadata_asset(
+            kind=MediaAsset.Kind.VIDEO,
+            status=MediaAsset.Status.REJECTED,
+        )
+        client = self.authenticated_client(self.owner)
+        path = f"/api/v1/projects/{self.project.pk}/assets/"
+
+        kind_response = client.get(path, {"kind": MediaAsset.Kind.IMAGE})
+        status_response = client.get(path, {"status": MediaAsset.Status.REJECTED})
+        invalid_kind = client.get(path, {"kind": "document"})
+        invalid_status = client.get(path, {"status": "in_progress"})
+
+        self.assertEqual(kind_response.status_code, 200)
+        self.assertEqual(
+            [item["id"] for item in kind_response.data["results"]],
+            [str(image.pk)],
+        )
+        self.assertEqual(status_response.status_code, 200)
+        self.assertEqual(
+            [item["id"] for item in status_response.data["results"]],
+            [str(rejected_video.pk)],
+        )
+        self.assertEqual(invalid_kind.status_code, 400)
+        self.assertEqual(invalid_status.status_code, 400)
+
+    def test_metadata_allowlist_and_verified_mime_visibility(self):
+        asset = self.create_metadata_asset()
+        client = self.authenticated_client(self.owner)
+        response = client.get(f"/api/v1/assets/{asset.pk}/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            set(response.data),
+            {
+                "id",
+                "project_id",
+                "kind",
+                "origin",
+                "status",
+                "original_filename",
+                "size_bytes",
+                "created_at",
+                "updated_at",
+                "verified_at",
+            },
+        )
+        for forbidden_field in (
+            "file",
+            "file_url",
+            "storage_key",
+            "claimed_mime_type",
+            "sha256",
+            "metadata",
+            "uploaded_by",
+            "owner",
+        ):
+            self.assertNotIn(forbidden_field, response.data)
+
+        with patch("assets.services._assert_upload_transaction_boundary"):
+            verified_asset = _create_quarantined_upload(
+                self.project.pk,
+                self.owner,
+                SimpleUploadedFile(
+                    "verified.vtt",
+                    b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nCaption\n",
+                    content_type="text/vtt",
+                ),
+                MediaAsset.Kind.SUBTITLE,
+            )
+        verified_asset = inspect_quarantined_asset(verified_asset.pk)
+        verified_response = client.get(
+            f"/api/v1/assets/{verified_asset.pk}/"
+        )
+
+        self.assertEqual(verified_response.status_code, 200)
+        self.assertEqual(
+            verified_response.data["verified_mime_type"],
+            "text/vtt",
+        )
+        self.assertNotIn("sha256", verified_response.data)
+        self.assertNotIn("metadata", verified_response.data)
+
+    def test_metadata_endpoints_do_not_allow_mutations(self):
+        asset = self.create_metadata_asset()
+        client = self.authenticated_client(self.owner)
+
+        detail_response = client.patch(
+            f"/api/v1/assets/{asset.pk}/",
+            {"status": MediaAsset.Status.READY},
+            format="json",
+        )
+        list_response = client.post(
+            f"/api/v1/projects/{self.project.pk}/assets/",
+            {"status": MediaAsset.Status.READY},
+            format="json",
+        )
+
+        self.assertEqual(detail_response.status_code, 405)
+        self.assertEqual(list_response.status_code, 405)
+        asset.refresh_from_db()
+        self.assertEqual(asset.status, MediaAsset.Status.QUARANTINED)
