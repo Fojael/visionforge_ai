@@ -25,6 +25,7 @@ from .models import (
     SceneAsset,
     SubtitleTrack,
     _ASSET_VERIFICATION_WRITE,
+    asset_upload_to,
     validate_verified_asset,
 )
 
@@ -32,6 +33,13 @@ from .models import (
 logger = logging.getLogger(__name__)
 
 UPLOAD_DB_ALIAS = "default"
+
+UPLOAD_KIND_MAX_BYTES = {
+    MediaAsset.Kind.IMAGE: 25 * 1024 * 1024,
+    MediaAsset.Kind.VIDEO: 256 * 1024 * 1024,
+    MediaAsset.Kind.AUDIO: 128 * 1024 * 1024,
+    MediaAsset.Kind.SUBTITLE: 5 * 1024 * 1024,
+}
 
 
 class UploadTransactionBoundaryError(RuntimeError):
@@ -87,11 +95,22 @@ def create_quarantined_upload(project_id, actor, uploaded_file, kind):
                 raise ValidationError(
                     "Uploads are not allowed for deleted or expired projects."
                 )
+            if project.status == VideoProject.Status.ARCHIVED:
+                raise ValidationError("Uploads are not allowed for archived projects.")
+            if project.status not in {
+                VideoProject.Status.DRAFT,
+                VideoProject.Status.ACTIVE,
+            }:
+                raise ValidationError("Uploads are not allowed for this project status.")
             if kind not in VERIFIED_MIME_TYPES:
                 raise ValidationError({"kind": "Unsupported media type."})
 
             size_bytes = getattr(uploaded_file, "size", 0)
-            if not size_bytes or size_bytes > settings.VISIONFORGE_MAX_ASSET_BYTES:
+            effective_limit = min(
+                UPLOAD_KIND_MAX_BYTES[kind],
+                settings.VISIONFORGE_MAX_ASSET_BYTES,
+            )
+            if not size_bytes or size_bytes > effective_limit:
                 raise ValidationError(
                     {"file": "Upload is empty or exceeds the size limit."}
                 )
@@ -114,8 +133,19 @@ def create_quarantined_upload(project_id, actor, uploaded_file, kind):
             )
             asset.full_clean()
             storage_write_started = True
-            asset.file.save(filename, uploaded_file, save=False)
-            storage_key = asset.file.name
+            generated_name = asset.file.field.generate_filename(asset, filename)
+            storage = asset.file.storage
+            candidate_existed = storage.exists(generated_name)
+            try:
+                asset.file.save(filename, uploaded_file, save=False)
+                storage_key = asset.file.name
+            except Exception:
+                # FieldFile.save does not return a key when storage.save raises.
+                # Use the preflight name only when it did not exist and is now
+                # the object written by this upload attempt.
+                if not candidate_existed and storage.exists(generated_name):
+                    storage_key = generated_name
+                raise
             asset.save(using=UPLOAD_DB_ALIAS)
         return asset
     except Exception as error:
@@ -132,6 +162,19 @@ def create_quarantined_upload(project_id, actor, uploaded_file, kind):
 
 
 def _cleanup_failed_upload(asset, storage_key):
+    project_prefix = f"{asset.project_id}/"
+    normalized_key = str(storage_key).replace("\\", "/")
+    if (
+        not normalized_key.startswith(project_prefix)
+        or ".." in PurePosixPath(normalized_key).parts
+        or PurePosixPath(normalized_key).is_absolute()
+    ):
+        logger.error(
+            "Skipped failed-upload cleanup because the storage key is outside "
+            "the generated project namespace (asset_id=%s).",
+            asset.pk,
+        )
+        return
     try:
         if (
             MediaAsset.objects.using(UPLOAD_DB_ALIAS)
@@ -153,8 +196,8 @@ def _cleanup_failed_upload(asset, storage_key):
         )
         return
 
-    storage = asset.file.storage
     try:
+        storage = asset.file.storage
         if storage.exists(storage_key):
             storage.delete(storage_key)
             if storage.exists(storage_key):

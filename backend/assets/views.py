@@ -1,6 +1,9 @@
+from django.core.exceptions import PermissionDenied, ValidationError as DjangoValidationError
 from django.http import Http404
+from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.pagination import PageNumberPagination
+from rest_framework.parsers import MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -8,7 +11,8 @@ from rest_framework.views import APIView
 from projects.models import VideoProject
 
 from .models import MediaAsset
-from .serializers import MediaAssetMetadataSerializer
+from .serializers import MediaAssetMetadataSerializer, MediaAssetUploadSerializer
+from .services import create_quarantined_upload
 
 
 class AssetPagination(PageNumberPagination):
@@ -19,6 +23,7 @@ class AssetPagination(PageNumberPagination):
 
 class ProjectAssetListView(APIView):
     permission_classes = (IsAuthenticated,)
+    parser_classes = (MultiPartParser,)
 
     def get(self, request, project_id):
         project = VideoProject.objects.filter(
@@ -29,7 +34,10 @@ class ProjectAssetListView(APIView):
         if project is None:
             raise Http404
 
-        queryset = MediaAsset.objects.filter(project=project)
+        queryset = MediaAsset.objects.filter(
+            project=project,
+            deleted_at__isnull=True,
+        ).exclude(status=MediaAsset.Status.DELETED)
         kind = request.query_params.get("kind")
         if kind is not None:
             if kind not in MediaAsset.Kind.values:
@@ -52,6 +60,73 @@ class ProjectAssetListView(APIView):
         serializer = MediaAssetMetadataSerializer(page, many=True)
         return paginator.get_paginated_response(serializer.data)
 
+    def post(self, request, project_id):
+        data_keys = set(request.data.keys())
+        file_keys = set(request.FILES.keys())
+        unknown_fields = (data_keys | file_keys) - {"file", "kind"}
+        if unknown_fields:
+            raise serializers.ValidationError(
+                {field: "Unknown field." for field in sorted(unknown_fields)}
+            )
+        if len(request.FILES.getlist("file")) != 1:
+            raise serializers.ValidationError(
+                {"file": "Exactly one file upload is required."}
+            )
+        if len(request.data.getlist("kind")) != 1:
+            raise serializers.ValidationError(
+                {"kind": "Exactly one kind value is required."}
+            )
+        if any(key != "file" for key in request.FILES.keys()):
+            raise serializers.ValidationError(
+                {"file": "Additional uploaded files are not allowed."}
+            )
+
+        project = VideoProject.objects.filter(
+            pk=project_id,
+            owner=request.user,
+        ).first()
+        if project is None:
+            raise Http404
+        if project.deleted_at is not None or (
+            project.retention_until is not None
+            and project.retention_until <= timezone.now()
+        ):
+            raise Http404
+        if project.status == VideoProject.Status.ARCHIVED:
+            return Response(
+                {"project": "Uploads are not allowed for archived projects."},
+                status=409,
+            )
+        if project.status not in {
+            VideoProject.Status.DRAFT,
+            VideoProject.Status.ACTIVE,
+        }:
+            raise serializers.ValidationError(
+                {"project": "Uploads are not allowed for this project status."}
+            )
+
+        upload_serializer = MediaAssetUploadSerializer(data=request.data)
+        upload_serializer.is_valid(raise_exception=True)
+
+        try:
+            asset = create_quarantined_upload(
+                project_id,
+                request.user,
+                upload_serializer.validated_data["file"],
+                upload_serializer.validated_data["kind"],
+            )
+        except PermissionDenied as exc:
+            raise Http404 from exc
+        except DjangoValidationError as exc:
+            if hasattr(exc, "message_dict"):
+                raise serializers.ValidationError(exc.message_dict) from exc
+            raise serializers.ValidationError(exc.messages) from exc
+
+        return Response(
+            MediaAssetMetadataSerializer(asset).data,
+            status=201,
+        )
+
 
 class AssetDetailView(APIView):
     permission_classes = (IsAuthenticated,)
@@ -63,7 +138,9 @@ class AssetDetailView(APIView):
                 pk=asset_id,
                 project__owner=request.user,
                 project__deleted_at__isnull=True,
+                deleted_at__isnull=True,
             )
+            .exclude(status=MediaAsset.Status.DELETED)
             .first()
         )
         if asset is None:

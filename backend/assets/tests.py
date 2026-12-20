@@ -489,18 +489,24 @@ class MediaAssetTests(DatabaseTestCase):
             slug="generated-storage-key",
         )
         storage = storages["default"]
-        asset = self.create_upload(
-            active_project.pk,
-            self.owner,
-            SimpleUploadedFile("reference.png", b"data", content_type="image/png"),
-            MediaAsset.Kind.IMAGE,
-        )
-
+        original_save = storage.save
+        with patch.object(storage, "save", wraps=original_save) as storage_save:
+            asset = self.create_upload(
+                active_project.pk,
+                self.owner,
+                SimpleUploadedFile("reference.png", b"data", content_type="image/png"),
+                MediaAsset.Kind.IMAGE,
+            )
+        storage_save.assert_called_once()
         self.assertRegex(
             asset.file.name,
             rf"^{active_project.pk}/[0-9a-f]{{32}}\.png$",
         )
         self.assertTrue(storage.exists(asset.file.name))
+        self.assertEqual(
+            storage_save.call_args.args[0].replace("\\", "/"),
+            asset.file.name,
+        )
 
     def test_upload_rejects_nested_transaction_before_storage_write(self):
         storage = storages["default"]
@@ -526,7 +532,7 @@ class MediaAssetTests(DatabaseTestCase):
             title="Failed persistence",
             slug="failed-persistence",
         )
-        storage = storages["default"]
+        storage = MediaAsset._meta.get_field("file").storage
         saved = []
         original_save = MediaAsset.save
         requested_key = f"{project.pk}/collision.png"
@@ -545,15 +551,18 @@ class MediaAssetTests(DatabaseTestCase):
             ),
             patch.object(MediaAsset, "save", new=save_then_fail),
         ):
-            with self.assertRaisesRegex(RuntimeError, "persistence failed"):
-                self.create_upload(
-                    project.pk,
-                    self.owner,
-                    SimpleUploadedFile("reference.png", b"data", content_type="image/png"),
-                    MediaAsset.Kind.IMAGE,
-                )
+            storage_save_original = storage.save
+            with patch.object(storage, "save", wraps=storage_save_original) as storage_save:
+                with self.assertRaisesRegex(RuntimeError, "persistence failed"):
+                    self.create_upload(
+                        project.pk,
+                        self.owner,
+                        SimpleUploadedFile("reference.png", b"data", content_type="image/png"),
+                        MediaAsset.Kind.IMAGE,
+                    )
 
         asset, storage_key = saved[0]
+        storage_save.assert_called_once()
         self.assertNotEqual(storage_key, requested_key)
         self.assertFalse(storage.exists(storage_key))
         with storage.open(requested_key, "rb") as stored_file:
@@ -592,6 +601,39 @@ class MediaAssetTests(DatabaseTestCase):
             any("error_type=OSError" in entry for entry in captured_logs.output)
         )
         self.assertNotIn("private path", "\n".join(captured_logs.output))
+        self.assertEqual(MediaAsset.objects.filter(project=project).count(), 0)
+
+    def test_storage_write_then_raise_is_cleaned_from_generated_namespace(self):
+        project = VideoProject.objects.create(
+            owner=self.owner,
+            title="Partial storage write",
+            slug="partial-storage-write",
+        )
+        storage = storages["default"]
+        generated_name = f"{project.pk}/partial-write.png"
+        original_save = storage.save
+
+        def write_then_raise(name, content, max_length=None):
+            original_save(name, content, max_length=max_length)
+            raise OSError("storage write failed after persistence")
+
+        with (
+            patch.object(
+                MediaAsset._meta.get_field("file"),
+                "upload_to",
+                return_value=generated_name,
+            ),
+            patch.object(storage, "save", side_effect=write_then_raise),
+            self.assertRaisesRegex(OSError, "storage write failed after persistence"),
+        ):
+            self.create_upload(
+                project.pk,
+                self.owner,
+                SimpleUploadedFile("partial.png", b"partial", content_type="image/png"),
+                MediaAsset.Kind.IMAGE,
+            )
+
+        self.assertFalse(storage.exists(generated_name))
         self.assertEqual(MediaAsset.objects.filter(project=project).count(), 0)
 
     def test_cleanup_does_not_delete_a_client_named_unrelated_file(self):
@@ -1097,6 +1139,56 @@ class MediaAssetMetadataAPITests(DatabaseTestCase):
             404,
         )
 
+    def test_independently_deleted_asset_is_hidden_but_pending_asset_is_visible(self):
+        deleted_asset = self.create_metadata_asset()
+        deleted_asset.status = MediaAsset.Status.DELETED
+        deleted_asset.deleted_at = timezone.now()
+        deleted_asset.save(update_fields=["status", "deleted_at", "updated_at"])
+
+        pending_asset = self.create_metadata_asset(
+            status=MediaAsset.Status.DELETION_PENDING,
+        )
+        with patch("assets.services._assert_upload_transaction_boundary"):
+            ready_asset = _create_quarantined_upload(
+                self.project.pk,
+                self.owner,
+                SimpleUploadedFile(
+                    "ready.vtt",
+                    b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nReady\n",
+                    content_type="text/vtt",
+                ),
+                MediaAsset.Kind.SUBTITLE,
+            )
+        ready_asset = inspect_quarantined_asset(ready_asset.pk)
+        quarantined_asset = self.create_metadata_asset()
+        client = self.authenticated_client(self.owner)
+        path = f"/api/v1/projects/{self.project.pk}/assets/"
+
+        list_response = client.get(path)
+
+        self.assertEqual(list_response.status_code, 200)
+        returned_ids = {item["id"] for item in list_response.data["results"]}
+        self.assertNotIn(str(deleted_asset.pk), returned_ids)
+        self.assertIn(str(pending_asset.pk), returned_ids)
+        self.assertIn(str(ready_asset.pk), returned_ids)
+        self.assertIn(str(quarantined_asset.pk), returned_ids)
+        self.assertEqual(
+            client.get(f"/api/v1/assets/{deleted_asset.pk}/").status_code,
+            404,
+        )
+        self.assertEqual(
+            client.get(f"/api/v1/assets/{pending_asset.pk}/").status_code,
+            200,
+        )
+        self.assertEqual(
+            client.get(f"/api/v1/assets/{ready_asset.pk}/").status_code,
+            200,
+        )
+        self.assertEqual(
+            client.get(f"/api/v1/assets/{quarantined_asset.pk}/").status_code,
+            200,
+        )
+
     def test_default_and_maximum_page_sizes_and_deterministic_ordering(self):
         assets = [
             MediaAsset(
@@ -1228,10 +1320,219 @@ class MediaAssetMetadataAPITests(DatabaseTestCase):
         list_response = client.post(
             f"/api/v1/projects/{self.project.pk}/assets/",
             {"status": MediaAsset.Status.READY},
-            format="json",
+            format="multipart",
         )
 
         self.assertEqual(detail_response.status_code, 405)
-        self.assertEqual(list_response.status_code, 405)
+        self.assertEqual(list_response.status_code, 400)
         asset.refresh_from_db()
         self.assertEqual(asset.status, MediaAsset.Status.QUARANTINED)
+
+    def test_multipart_upload_creates_quarantined_asset(self):
+        client = self.authenticated_client(self.owner)
+        path = f"/api/v1/projects/{self.project.pk}/assets/"
+
+        with patch("assets.services._assert_upload_transaction_boundary"):
+            response = client.post(
+                path,
+                {
+                    "file": SimpleUploadedFile(
+                        "upload.png",
+                        b"not verified in this checkpoint",
+                        content_type="text/plain",
+                    ),
+                    "kind": MediaAsset.Kind.IMAGE,
+                },
+                format="multipart",
+            )
+
+        self.assertEqual(response.status_code, 201)
+        asset = MediaAsset.objects.get(pk=response.data["id"])
+        self.assertEqual(asset.status, MediaAsset.Status.QUARANTINED)
+        self.assertEqual(asset.project, self.project)
+        self.assertEqual(asset.uploaded_by, self.owner)
+
+    def test_multipart_upload_rejects_invalid_requests_and_project_states(self):
+        client = self.authenticated_client(self.owner)
+        path = f"/api/v1/projects/{self.project.pk}/assets/"
+
+        missing_file = client.post(path, {"kind": MediaAsset.Kind.IMAGE}, format="multipart")
+        missing_kind = client.post(
+            path,
+            {
+                "file": SimpleUploadedFile(
+                    "upload.png",
+                    b"data",
+                    content_type="text/plain",
+                )
+            },
+            format="multipart",
+        )
+        invalid_kind = client.post(
+            path,
+            {
+                "file": SimpleUploadedFile(
+                    "upload.png",
+                    b"data",
+                    content_type="text/plain",
+                ),
+                "kind": "document",
+            },
+            format="multipart",
+        )
+        unknown_field = client.post(
+            path,
+            {
+                "file": SimpleUploadedFile(
+                    "upload.png",
+                    b"data",
+                    content_type="text/plain",
+                ),
+                "kind": MediaAsset.Kind.IMAGE,
+                "project_id": str(uuid.uuid4()),
+            },
+            format="multipart",
+        )
+        wrong_extension = client.post(
+            path,
+            {
+                "file": SimpleUploadedFile(
+                    "upload.txt",
+                    b"data",
+                    content_type="text/plain",
+                ),
+                "kind": MediaAsset.Kind.IMAGE,
+            },
+            format="multipart",
+        )
+
+        archived_project = VideoProject.objects.create(
+            owner=self.owner,
+            title="Archived upload project",
+            slug="archived-upload-project",
+            status=VideoProject.Status.ARCHIVED,
+        )
+        with patch("assets.services._assert_upload_transaction_boundary"):
+            archived_response = client.post(
+                f"/api/v1/projects/{archived_project.pk}/assets/",
+                {
+                    "file": SimpleUploadedFile(
+                        "upload.png",
+                        b"data",
+                        content_type="text/plain",
+                    ),
+                    "kind": MediaAsset.Kind.IMAGE,
+                },
+                format="multipart",
+            )
+
+        foreign_project = VideoProject.objects.create(
+            owner=self.other_user,
+            title="Foreign upload project",
+            slug="foreign-upload-project",
+        )
+        foreign_response = client.post(
+            f"/api/v1/projects/{foreign_project.pk}/assets/",
+            {
+                "file": SimpleUploadedFile(
+                    "upload.png",
+                    b"data",
+                    content_type="text/plain",
+                ),
+                "kind": MediaAsset.Kind.IMAGE,
+            },
+            format="multipart",
+        )
+
+        deleted_project = VideoProject.objects.create(
+            owner=self.owner,
+            title="Deleted upload project",
+            slug="deleted-upload-project",
+        )
+        soft_delete_project(deleted_project.pk, self.owner)
+        deleted_response = client.post(
+            f"/api/v1/projects/{deleted_project.pk}/assets/",
+            {
+                "file": SimpleUploadedFile(
+                    "upload.png",
+                    b"data",
+                    content_type="text/plain",
+                ),
+                "kind": MediaAsset.Kind.IMAGE,
+            },
+            format="multipart",
+        )
+
+        expired_project = VideoProject.objects.create(
+            owner=self.owner,
+            title="Expired upload project",
+            slug="expired-upload-project",
+        )
+        expired_project.deleted_at = timezone.now() - timedelta(days=2)
+        expired_project.retention_until = timezone.now() - timedelta(days=1)
+        expired_project.save(
+            update_fields=["deleted_at", "retention_until", "updated_at"]
+        )
+        expired_response = client.post(
+            f"/api/v1/projects/{expired_project.pk}/assets/",
+            {
+                "file": SimpleUploadedFile(
+                    "upload.png",
+                    b"data",
+                    content_type="text/plain",
+                ),
+                "kind": MediaAsset.Kind.IMAGE,
+            },
+            format="multipart",
+        )
+
+        self.assertEqual(missing_file.status_code, 400)
+        self.assertEqual(missing_kind.status_code, 400)
+        self.assertEqual(invalid_kind.status_code, 400)
+        self.assertEqual(unknown_field.status_code, 400)
+        self.assertEqual(wrong_extension.status_code, 400)
+        self.assertEqual(archived_response.status_code, 409)
+        self.assertEqual(foreign_response.status_code, 404)
+        self.assertEqual(deleted_response.status_code, 404)
+        self.assertEqual(expired_response.status_code, 404)
+
+    def test_multipart_upload_rejects_duplicate_and_extra_files(self):
+        client = self.authenticated_client(self.owner)
+        path = f"/api/v1/projects/{self.project.pk}/assets/"
+
+        duplicate_files = client.post(
+            path,
+            {
+                "file": [
+                    SimpleUploadedFile("one.png", b"one", content_type="image/png"),
+                    SimpleUploadedFile("two.png", b"two", content_type="image/png"),
+                ],
+                "kind": MediaAsset.Kind.IMAGE,
+            },
+            format="multipart",
+        )
+        extra_named_file = client.post(
+            path,
+            {
+                "file": SimpleUploadedFile("one.png", b"one", content_type="image/png"),
+                "kind": MediaAsset.Kind.IMAGE,
+                "other": SimpleUploadedFile(
+                    "other.png",
+                    b"two",
+                    content_type="image/png",
+                ),
+            },
+            format="multipart",
+        )
+        duplicate_kind = client.post(
+            path,
+            {
+                "file": SimpleUploadedFile("one.png", b"one", content_type="image/png"),
+                "kind": [MediaAsset.Kind.IMAGE, MediaAsset.Kind.IMAGE],
+            },
+            format="multipart",
+        )
+
+        self.assertEqual(duplicate_files.status_code, 400)
+        self.assertEqual(extra_named_file.status_code, 400)
+        self.assertEqual(duplicate_kind.status_code, 400)
