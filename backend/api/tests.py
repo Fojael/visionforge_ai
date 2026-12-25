@@ -1,10 +1,9 @@
-import unittest
-
 from django.db import connection
+from django.test import SimpleTestCase, TestCase
 from rest_framework.test import APIClient
 
 
-class HealthEndpointTests(unittest.TestCase):
+class HealthEndpointTests(SimpleTestCase):
     def setUp(self):
         self.client = APIClient()
 
@@ -20,7 +19,7 @@ class HealthEndpointTests(unittest.TestCase):
         self.assertEqual(response.status_code, 405)
 
 
-class DatabaseConnectivityTests(unittest.TestCase):
+class DatabaseConnectivityTests(TestCase):
     def test_database_executes_read_only_query(self):
         with connection.cursor() as cursor:
             cursor.execute("SELECT 1")

@@ -4,17 +4,17 @@ from datetime import timedelta
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, connection, transaction
 from django.db.utils import DatabaseError
+from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import AccessToken
 
 from accounts.models import User
-from common.testing import DatabaseTestCase
 from .models import PromptRevision, Scene, Storyboard, VideoProject
 from .services import create_prompt_revision, soft_delete_project
 
 
-class ProjectModelTests(DatabaseTestCase):
+class ProjectModelTests(TestCase):
     def setUp(self):
         super().setUp()
         self.owner = User.objects.create_user("owner@example.com", "Password-123!")
@@ -223,7 +223,7 @@ class ProjectModelTests(DatabaseTestCase):
             )
 
 
-class VideoProjectAPITests(DatabaseTestCase):
+class VideoProjectAPITests(TestCase):
     def setUp(self):
         super().setUp()
         self.owner = User.objects.create_user(
@@ -486,7 +486,7 @@ class VideoProjectAPITests(DatabaseTestCase):
         )
 
 
-class StoryboardAndSceneAPITests(DatabaseTestCase):
+class StoryboardAndSceneAPITests(TestCase):
     def setUp(self):
         super().setUp()
         self.owner = User.objects.create_user(
@@ -807,7 +807,7 @@ class StoryboardAndSceneAPITests(DatabaseTestCase):
         )
 
 
-class PromptRevisionAPITests(DatabaseTestCase):
+class PromptRevisionAPITests(TestCase):
     def setUp(self):
         super().setUp()
         self.owner = User.objects.create_user(

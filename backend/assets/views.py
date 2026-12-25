@@ -12,7 +12,11 @@ from projects.models import VideoProject
 
 from .models import MediaAsset
 from .serializers import MediaAssetMetadataSerializer, MediaAssetUploadSerializer
-from .services import create_quarantined_upload
+from .services import (
+    create_quarantined_upload,
+    inspect_quarantined_asset,
+    publish_ready_asset,
+)
 
 
 class AssetPagination(PageNumberPagination):
@@ -114,6 +118,7 @@ class ProjectAssetListView(APIView):
                 request.user,
                 upload_serializer.validated_data["file"],
                 upload_serializer.validated_data["kind"],
+                idempotency_key=request.headers.get("Idempotency-Key"),
             )
         except PermissionDenied as exc:
             raise Http404 from exc
@@ -122,9 +127,10 @@ class ProjectAssetListView(APIView):
                 raise serializers.ValidationError(exc.message_dict) from exc
             raise serializers.ValidationError(exc.messages) from exc
 
+        replay = getattr(asset, "_upload_replay", False)
         return Response(
             MediaAssetMetadataSerializer(asset).data,
-            status=201,
+            status=200 if replay else 201,
         )
 
 
@@ -146,3 +152,45 @@ class AssetDetailView(APIView):
         if asset is None:
             raise Http404
         return Response(MediaAssetMetadataSerializer(asset).data)
+
+
+class AssetVerificationView(APIView):
+    permission_classes = (IsAuthenticated,)
+
+    def post(self, request, asset_id):
+        asset = MediaAsset.objects.filter(
+            pk=asset_id,
+            project__owner=request.user,
+            project__deleted_at__isnull=True,
+            deleted_at__isnull=True,
+        ).first()
+        if asset is None:
+            raise Http404
+        try:
+            verified = inspect_quarantined_asset(asset.pk)
+        except DjangoValidationError as exc:
+            if hasattr(exc, "message_dict"):
+                raise serializers.ValidationError(exc.message_dict) from exc
+            raise serializers.ValidationError(exc.messages) from exc
+        return Response(MediaAssetMetadataSerializer(verified).data)
+
+
+class AssetPublicationView(APIView):
+    permission_classes = (IsAuthenticated,)
+
+    def post(self, request, asset_id):
+        asset = MediaAsset.objects.filter(
+            pk=asset_id,
+            project__owner=request.user,
+            project__deleted_at__isnull=True,
+            deleted_at__isnull=True,
+        ).first()
+        if asset is None:
+            raise Http404
+        try:
+            published = publish_ready_asset(asset.pk)
+        except DjangoValidationError as exc:
+            if hasattr(exc, "message_dict"):
+                raise serializers.ValidationError(exc.message_dict) from exc
+            raise serializers.ValidationError(exc.messages) from exc
+        return Response(MediaAssetMetadataSerializer(published).data)

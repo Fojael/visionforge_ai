@@ -10,8 +10,9 @@ from pathlib import Path, PurePosixPath
 
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.files import File
 from django.core.files.storage import storages
-from django.db import connections, transaction
+from django.db import IntegrityError, connections, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -25,6 +26,7 @@ from .models import (
     SceneAsset,
     SubtitleTrack,
     _ASSET_VERIFICATION_WRITE,
+    _ASSET_PUBLICATION_WRITE,
     asset_upload_to,
     validate_verified_asset,
 )
@@ -74,80 +76,149 @@ VERIFIED_MIME_TYPES = {
 }
 
 
-def create_quarantined_upload(project_id, actor, uploaded_file, kind):
+def _upload_request_hash(project_id, actor, uploaded_file, kind, filename):
+    digest = hashlib.sha256()
+    digest.update(f"{project_id}\0{actor.pk}\0{kind}\0{filename}\0".encode())
+    if hasattr(uploaded_file, "seek"):
+        uploaded_file.seek(0)
+    if hasattr(uploaded_file, "chunks"):
+        for chunk in uploaded_file.chunks():
+            digest.update(chunk)
+    else:
+        while True:
+            chunk = uploaded_file.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    if hasattr(uploaded_file, "seek"):
+        uploaded_file.seek(0)
+    return digest.hexdigest()
+
+
+def create_quarantined_upload(
+    project_id,
+    actor,
+    uploaded_file,
+    kind,
+    *,
+    idempotency_key=None,
+):
     _assert_upload_transaction_boundary()
+    idempotency_key = (idempotency_key or "").strip()
+    if idempotency_key and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", idempotency_key) is None:
+        raise ValidationError({"Idempotency-Key": "Invalid idempotency key."})
     asset = None
     storage_key = None
     storage_write_started = False
+    raw_name = str(getattr(uploaded_file, "name", "")).replace("\\", "/")
+    filename = raw_name.rsplit("/", 1)[-1].strip()[:255]
+    request_hash = (
+        _upload_request_hash(project_id, actor, uploaded_file, kind, filename)
+        if idempotency_key
+        else ""
+    )
     try:
-        with transaction.atomic(using=UPLOAD_DB_ALIAS):
-            project = (
-                VideoProject.objects.using(UPLOAD_DB_ALIAS)
-                .select_for_update()
-                .get(pk=project_id)
-            )
-            if project.owner_id != actor.pk:
-                raise PermissionDenied("You do not own this project.")
-            now = timezone.now()
-            if project.deleted_at is not None or (
-                project.retention_until is not None and project.retention_until <= now
-            ):
-                raise ValidationError(
-                    "Uploads are not allowed for deleted or expired projects."
-                )
-            if project.status == VideoProject.Status.ARCHIVED:
-                raise ValidationError("Uploads are not allowed for archived projects.")
-            if project.status not in {
-                VideoProject.Status.DRAFT,
-                VideoProject.Status.ACTIVE,
-            }:
-                raise ValidationError("Uploads are not allowed for this project status.")
-            if kind not in VERIFIED_MIME_TYPES:
-                raise ValidationError({"kind": "Unsupported media type."})
+        try:
+            with transaction.atomic(using=UPLOAD_DB_ALIAS):
+                if idempotency_key:
+                    existing = (
+                        MediaAsset.objects.using(UPLOAD_DB_ALIAS)
+                        .filter(
+                            project_id=project_id,
+                            uploaded_by=actor,
+                            upload_idempotency_key=idempotency_key,
+                        )
+                        .first()
+                    )
+                    if existing is not None:
+                        if existing.upload_request_hash != request_hash:
+                            raise ValidationError(
+                                {"Idempotency-Key": "Key has already been used for a different upload."}
+                            )
+                        existing._upload_replay = True
+                        return existing
 
-            size_bytes = getattr(uploaded_file, "size", 0)
-            effective_limit = min(
-                UPLOAD_KIND_MAX_BYTES[kind],
-                settings.VISIONFORGE_MAX_ASSET_BYTES,
-            )
-            if not size_bytes or size_bytes > effective_limit:
-                raise ValidationError(
-                    {"file": "Upload is empty or exceeds the size limit."}
+                project = (
+                    VideoProject.objects.using(UPLOAD_DB_ALIAS)
+                    .select_for_update()
+                    .get(pk=project_id)
                 )
-            raw_name = str(getattr(uploaded_file, "name", "")).replace("\\", "/")
-            filename = raw_name.rsplit("/", 1)[-1].strip()[:255]
-            if not filename or any(ord(char) < 32 for char in filename):
-                raise ValidationError({"file": "Invalid uploaded filename."})
-            uploaded_file.name = filename
+                if project.owner_id != actor.pk:
+                    raise PermissionDenied("You do not own this project.")
+                now = timezone.now()
+                if project.deleted_at is not None or (
+                    project.retention_until is not None and project.retention_until <= now
+                ):
+                    raise ValidationError(
+                        "Uploads are not allowed for deleted or expired projects."
+                    )
+                if project.status == VideoProject.Status.ARCHIVED:
+                    raise ValidationError("Uploads are not allowed for archived projects.")
+                if project.status not in {
+                    VideoProject.Status.DRAFT,
+                    VideoProject.Status.ACTIVE,
+                }:
+                    raise ValidationError("Uploads are not allowed for this project status.")
+                if kind not in VERIFIED_MIME_TYPES:
+                    raise ValidationError({"kind": "Unsupported media type."})
 
-            asset = MediaAsset(
-                project=project,
-                uploaded_by=actor,
-                file=uploaded_file,
-                original_filename=filename[:255],
-                kind=kind,
-                origin=MediaAsset.Origin.UPLOAD,
-                status=MediaAsset.Status.QUARANTINED,
-                size_bytes=size_bytes,
-                claimed_mime_type=getattr(uploaded_file, "content_type", "")[:120],
-            )
-            asset.full_clean()
-            storage_write_started = True
-            generated_name = asset.file.field.generate_filename(asset, filename)
-            storage = asset.file.storage
-            candidate_existed = storage.exists(generated_name)
-            try:
-                asset.file.save(filename, uploaded_file, save=False)
-                storage_key = asset.file.name
-            except Exception:
-                # FieldFile.save does not return a key when storage.save raises.
-                # Use the preflight name only when it did not exist and is now
-                # the object written by this upload attempt.
-                if not candidate_existed and storage.exists(generated_name):
-                    storage_key = generated_name
-                raise
-            asset.save(using=UPLOAD_DB_ALIAS)
-        return asset
+                size_bytes = getattr(uploaded_file, "size", 0)
+                effective_limit = min(
+                    UPLOAD_KIND_MAX_BYTES[kind],
+                    settings.VISIONFORGE_MAX_ASSET_BYTES,
+                )
+                if not size_bytes or size_bytes > effective_limit:
+                    raise ValidationError(
+                        {"file": "Upload is empty or exceeds the size limit."}
+                    )
+                if not filename or any(ord(char) < 32 for char in filename):
+                    raise ValidationError({"file": "Invalid uploaded filename."})
+                uploaded_file.name = filename
+
+                asset = MediaAsset(
+                    project=project,
+                    uploaded_by=actor,
+                    file=uploaded_file,
+                    original_filename=filename[:255],
+                    kind=kind,
+                    origin=MediaAsset.Origin.UPLOAD,
+                    status=MediaAsset.Status.QUARANTINED,
+                    size_bytes=size_bytes,
+                    claimed_mime_type=getattr(uploaded_file, "content_type", "")[:120],
+                    upload_idempotency_key=idempotency_key,
+                    upload_request_hash=request_hash,
+                )
+                asset.full_clean()
+                storage_write_started = True
+                generated_name = asset.file.field.generate_filename(asset, filename)
+                storage = asset.file.storage
+                candidate_existed = storage.exists(generated_name)
+                try:
+                    asset.file.save(filename, uploaded_file, save=False)
+                    storage_key = asset.file.name
+                except Exception:
+                    if not candidate_existed and storage.exists(generated_name):
+                        storage_key = generated_name
+                    raise
+                asset.save(using=UPLOAD_DB_ALIAS)
+            return asset
+        except IntegrityError:
+            if asset is not None and storage_key:
+                _cleanup_failed_upload(asset, storage_key)
+            if idempotency_key:
+                existing = MediaAsset.objects.using(UPLOAD_DB_ALIAS).filter(
+                    project_id=project_id,
+                    uploaded_by=actor,
+                    upload_idempotency_key=idempotency_key,
+                ).first()
+                if existing is not None:
+                    if existing.upload_request_hash != request_hash:
+                        raise ValidationError(
+                            {"Idempotency-Key": "Key has already been used for a different upload."}
+                        )
+                    existing._upload_replay = True
+                    return existing
+            raise
     except Exception as error:
         if asset is not None and storage_key:
             _cleanup_failed_upload(asset, storage_key)
@@ -159,6 +230,118 @@ def create_quarantined_upload(project_id, actor, uploaded_file, kind):
                 type(error).__name__,
             )
         raise
+
+
+def persist_generated_asset(
+    project_id,
+    actor,
+    uploaded_file,
+    kind,
+    *,
+    correlation_key="",
+):
+    """Persist a local inference output through QUARANTINED -> READY -> PUBLISHED."""
+    _assert_upload_transaction_boundary()
+    if correlation_key:
+        existing = MediaAsset.objects.filter(
+            project_id=project_id,
+            uploaded_by=actor,
+            upload_idempotency_key=correlation_key,
+        ).first()
+        if existing is not None:
+            if existing.status == MediaAsset.Status.QUARANTINED:
+                existing = inspect_quarantined_asset(existing.pk)
+            if existing.status == MediaAsset.Status.READY:
+                return publish_ready_asset(existing.pk)
+            if existing.status == MediaAsset.Status.PUBLISHED:
+                return existing
+            raise ValidationError(
+                f"Correlated generated asset {existing.pk} is in non-recoverable state {existing.status}."
+            )
+
+    asset = None
+    storage_key = None
+    storage_write_started = False
+    raw_name = str(getattr(uploaded_file, "name", "")).replace("\\", "/")
+    filename = raw_name.rsplit("/", 1)[-1].strip()[:255]
+    try:
+        try:
+            with transaction.atomic(using=UPLOAD_DB_ALIAS):
+                project = (
+                    VideoProject.objects.using(UPLOAD_DB_ALIAS)
+                    .select_for_update()
+                    .get(pk=project_id)
+                )
+                if project.deleted_at is not None:
+                    raise ValidationError("Generated outputs cannot be saved to deleted projects.")
+                if kind not in VERIFIED_MIME_TYPES:
+                    raise ValidationError({"kind": "Unsupported media type."})
+                size_bytes = getattr(uploaded_file, "size", 0)
+                effective_limit = min(
+                    UPLOAD_KIND_MAX_BYTES[kind],
+                    settings.VISIONFORGE_MAX_ASSET_BYTES,
+                )
+                if not size_bytes or size_bytes > effective_limit:
+                    raise ValidationError({"file": "Generated output is empty or exceeds size limit."})
+                if not filename or any(ord(char) < 32 for char in filename):
+                    raise ValidationError({"file": "Invalid generated filename."})
+                uploaded_file.name = filename
+
+                asset = MediaAsset(
+                    project=project,
+                    uploaded_by=actor,
+                    file=uploaded_file,
+                    original_filename=filename[:255],
+                    kind=kind,
+                    origin=MediaAsset.Origin.GENERATED,
+                    status=MediaAsset.Status.QUARANTINED,
+                    size_bytes=size_bytes,
+                    claimed_mime_type=getattr(uploaded_file, "content_type", "")[:120],
+                    upload_idempotency_key=correlation_key,
+                )
+                asset.full_clean()
+                storage_write_started = True
+                generated_name = asset.file.field.generate_filename(asset, filename)
+                storage = asset.file.storage
+                candidate_existed = storage.exists(generated_name)
+                try:
+                    asset.file.save(filename, uploaded_file, save=False)
+                    storage_key = asset.file.name
+                except Exception:
+                    if not candidate_existed and storage.exists(generated_name):
+                        storage_key = generated_name
+                    raise
+                asset.save(using=UPLOAD_DB_ALIAS)
+        except IntegrityError:
+            if asset is not None and storage_key:
+                _cleanup_failed_upload(asset, storage_key)
+            if correlation_key:
+                existing = MediaAsset.objects.filter(
+                    project_id=project_id,
+                    uploaded_by=actor,
+                    upload_idempotency_key=correlation_key,
+                ).first()
+                if existing is not None:
+                    if existing.status == MediaAsset.Status.QUARANTINED:
+                        existing = inspect_quarantined_asset(existing.pk)
+                    if existing.status == MediaAsset.Status.READY:
+                        return publish_ready_asset(existing.pk)
+                    if existing.status == MediaAsset.Status.PUBLISHED:
+                        return existing
+            raise
+    except Exception as error:
+        if asset is not None and storage_key:
+            _cleanup_failed_upload(asset, storage_key)
+        elif storage_write_started:
+            logger.error(
+                "Could not safely clean up failed generated media (asset_id=%s, error_type=%s).",
+                asset.pk if asset is not None else "unknown",
+                type(error).__name__,
+            )
+        raise
+
+    verified = inspect_quarantined_asset(asset.pk)
+    return publish_ready_asset(verified.pk)
 
 
 def _cleanup_failed_upload(asset, storage_key):
@@ -178,7 +361,7 @@ def _cleanup_failed_upload(asset, storage_key):
     try:
         if (
             MediaAsset.objects.using(UPLOAD_DB_ALIAS)
-            .filter(file=storage_key)
+            .filter(Q(file=storage_key) | Q(published_file=storage_key))
             .exists()
         ):
             logger.warning(
@@ -488,6 +671,70 @@ def _mark_asset_verified(
 
 
 @transaction.atomic
+def publish_ready_asset(asset_id):
+    asset = MediaAsset.objects.select_for_update().get(pk=asset_id)
+    if asset.status != MediaAsset.Status.READY:
+        raise ValidationError("Only ready assets can be published.")
+    if not asset.file or not asset.file.storage.exists(asset.file.name):
+        raise ValidationError("Source media is missing; publication cannot complete.")
+
+    storage = asset.file.storage
+    if asset.sha256:
+        digest = hashlib.sha256()
+        with asset.file.open("rb") as source:
+            while True:
+                chunk = source.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        if digest.hexdigest() != asset.sha256:
+            raise ValidationError(
+                "Source media integrity check failed; publication cannot complete."
+            )
+
+    suffix = PurePosixPath(asset.file.name).suffix.lower()
+    published_key = f"published/{asset.project_id}/{asset.pk.hex}{suffix}"
+    with asset.file.open("rb") as source:
+        saved_key = storage.save(published_key, File(source))
+
+    if saved_key != published_key:
+        # Storage backends may normalize or deconflict keys. Never claim success
+        # unless the exact intended published namespace key is recoverable.
+        if storage.exists(saved_key):
+            storage.delete(saved_key)
+        raise ValidationError("Published storage key could not be allocated safely.")
+
+    try:
+        asset.published_file.name = saved_key
+        asset.status = MediaAsset.Status.PUBLISHED
+        asset.published_at = timezone.now()
+        token = _ASSET_PUBLICATION_WRITE.set(True)
+        try:
+            asset.save(
+                update_fields=[
+                    "published_file",
+                    "status",
+                    "published_at",
+                    "updated_at",
+                ]
+            )
+        finally:
+            _ASSET_PUBLICATION_WRITE.reset(token)
+    except Exception:
+        try:
+            if storage.exists(saved_key):
+                storage.delete(saved_key)
+        except Exception:
+            logger.exception(
+                "Failed to clean up published media after database publication failure "
+                "(asset_id=%s).",
+                asset.pk,
+            )
+        raise
+    return asset
+
+
+@transaction.atomic
 def request_asset_deletion(asset_id, actor, *, available_after=None):
     asset = MediaAsset.objects.select_for_update().get(pk=asset_id)
     if asset.project.owner_id != actor.pk:
@@ -508,19 +755,27 @@ def request_asset_deletion(asset_id, actor, *, available_after=None):
             "Detach this asset from scenes, audio, or subtitles before deleting it."
         )
 
-    if not asset.file:
+    if not asset.file and not asset.published_file:
         asset.status = MediaAsset.Status.DELETED
         asset.deleted_at = timezone.now()
         asset.save(update_fields=["status", "deleted_at", "updated_at"])
         return None
 
-    request = AssetDeletionRequest.objects.create(
-        asset=asset,
-        requested_by=actor,
-        storage_alias="default",
-        storage_key=asset.file.name,
-        available_after=available_after or timezone.now(),
-    )
+    due_at = available_after or timezone.now()
+    request = None
+    for storage_key in [
+        key for key in (asset.file.name, asset.published_file.name) if key
+    ]:
+        request, _ = AssetDeletionRequest.objects.get_or_create(
+            storage_alias="default",
+            storage_key=storage_key,
+            status=AssetDeletionRequest.Status.PENDING,
+            defaults={
+                "asset": asset,
+                "requested_by": actor,
+                "available_after": due_at,
+            },
+        )
     asset.status = MediaAsset.Status.DELETION_PENDING
     asset.save(update_fields=["status", "updated_at"])
     return request
@@ -576,13 +831,19 @@ def process_asset_deletion(request_id):
             ]
         )
         if request.asset_id:
-            asset = request.asset
-            asset.file = ""
-            asset.status = MediaAsset.Status.DELETED
-            asset.deleted_at = request.completed_at
-            asset.save(
-                update_fields=["file", "status", "deleted_at", "updated_at"]
-            )
+            asset = MediaAsset.objects.select_for_update().get(pk=request.asset_id)
+            update_fields = ["updated_at"]
+            if asset.file and asset.file.name == request.storage_key:
+                asset.file = ""
+                update_fields.append("file")
+            if asset.published_file and asset.published_file.name == request.storage_key:
+                asset.published_file = ""
+                update_fields.append("published_file")
+            if not asset.file and not asset.published_file:
+                asset.status = MediaAsset.Status.DELETED
+                asset.deleted_at = request.completed_at
+                update_fields.extend(["status", "deleted_at"])
+            asset.save(update_fields=update_fields)
     return request
 
 
@@ -595,16 +856,19 @@ def purge_expired_project(project_id, *, now=None):
     if project.retention_until > now:
         raise ValidationError("Project is still within its retention period.")
 
-    for asset in project.media_assets.exclude(file="").select_for_update():
-        AssetDeletionRequest.objects.get_or_create(
-            storage_alias="default",
-            storage_key=asset.file.name,
-            status=AssetDeletionRequest.Status.PENDING,
-            defaults={
-                "asset": asset,
-                "available_after": now,
-            },
-        )
+    for asset in project.media_assets.select_for_update():
+        for storage_key in [
+            key for key in (asset.file.name, asset.published_file.name) if key
+        ]:
+            AssetDeletionRequest.objects.get_or_create(
+                storage_alias="default",
+                storage_key=storage_key,
+                status=AssetDeletionRequest.Status.PENDING,
+                defaults={
+                    "asset": asset,
+                    "available_after": now,
+                },
+            )
     project.delete(allow_purge=True)
     return project_id
 

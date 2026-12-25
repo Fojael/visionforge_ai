@@ -7,8 +7,8 @@ from pathlib import Path, PurePosixPath
 
 from django.core.files.storage import FileSystemStorage, storages
 from django.core.management.base import BaseCommand, CommandError
-from django.db import DEFAULT_DB_ALIAS
-from django.db import transaction
+from django.db import DEFAULT_DB_ALIAS, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from assets.models import ALLOWED_EXTENSIONS, MediaAsset
@@ -93,8 +93,29 @@ class Command(BaseCommand):
             raise CommandError("The configured media root is not a directory.")
 
         cutoff = (timezone.now() - timedelta(hours=grace_hours)).timestamp()
+        self._scan_namespace(root, "", storage, cutoff, options["delete"], counts)
+
+        published_root = root / "published"
+        if (
+            published_root.exists()
+            and not _is_link_or_junction(published_root)
+            and published_root.is_dir()
+            and self._is_direct_child(root, published_root)
+        ):
+            self._scan_namespace(
+                published_root,
+                "published/",
+                storage,
+                cutoff,
+                options["delete"],
+                counts,
+            )
+
+        self._report(counts, options["delete"])
+
+    def _scan_namespace(self, namespace_root, key_prefix, storage, cutoff, delete, counts):
         try:
-            with os.scandir(root) as project_entries:
+            with os.scandir(namespace_root) as project_entries:
                 for project_entry in project_entries:
                     if not _is_project_directory(project_entry.name):
                         continue
@@ -106,23 +127,22 @@ class Command(BaseCommand):
                         ):
                             continue
                         project_path = Path(project_entry.path)
-                        if not self._is_direct_child(root, project_path):
+                        if not self._is_direct_child(namespace_root, project_path):
                             continue
                         self._scan_project_directory(
                             storage,
-                            root,
+                            namespace_root,
                             project_path,
                             project_entry.name,
                             cutoff,
-                            options["delete"],
+                            delete,
                             counts,
+                            key_prefix=key_prefix,
                         )
                     except OSError:
                         counts["failed"] += 1
         except OSError as error:
             raise CommandError("Could not scan the configured media root.") from error
-
-        self._report(counts, options["delete"])
 
     def _scan_project_directory(
         self,
@@ -133,6 +153,8 @@ class Command(BaseCommand):
         cutoff,
         delete,
         counts,
+        *,
+        key_prefix="",
     ):
         try:
             with os.scandir(project_path) as entries:
@@ -140,7 +162,7 @@ class Command(BaseCommand):
                     if not _is_managed_filename(entry.name):
                         continue
                     counts["scanned"] += 1
-                    storage_key = f"{project_name}/{entry.name}"
+                    storage_key = f"{key_prefix}{project_name}/{entry.name}"
                     if entry.is_symlink() or _is_link_or_junction(entry.path):
                         continue
                     try:
@@ -228,7 +250,7 @@ class Command(BaseCommand):
     @staticmethod
     def _is_referenced(storage_key):
         return MediaAsset.objects.using(DEFAULT_DB_ALIAS).filter(
-            file=storage_key
+            Q(file=storage_key) | Q(published_file=storage_key)
         ).exists()
 
     def _report(self, counts, delete):

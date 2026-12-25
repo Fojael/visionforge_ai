@@ -18,6 +18,10 @@ _ASSET_VERIFICATION_WRITE = ContextVar(
     "_asset_verification_write",
     default=False,
 )
+_ASSET_PUBLICATION_WRITE = ContextVar(
+    "_asset_publication_write",
+    default=False,
+)
 _ASSET_VERIFICATION_FIELDS = frozenset(
     {
         "file",
@@ -35,13 +39,25 @@ _ASSET_VERIFICATION_FIELDS = frozenset(
 
 
 def validate_verified_asset(asset, field_name="asset"):
-    if asset.status != MediaAsset.Status.READY:
+    if asset.status not in {MediaAsset.Status.READY, MediaAsset.Status.PUBLISHED}:
         raise ValidationError({field_name: "Only verified assets can be attached."})
 
 
 class MediaAssetQuerySet(ProtectedWriteQuerySet):
     protected_update_fields = (
-        frozenset({"project", "project_id", "uploaded_by", "uploaded_by_id", "status"})
+        frozenset(
+            {
+                "project",
+                "project_id",
+                "uploaded_by",
+                "uploaded_by_id",
+                "status",
+                "published_file",
+                "published_at",
+                "upload_idempotency_key",
+                "upload_request_hash",
+            }
+        )
         | _ASSET_VERIFICATION_FIELDS
     )
     protected_update_message = (
@@ -153,6 +169,7 @@ class MediaAsset(UUIDTimestampedModel):
     class Status(models.TextChoices):
         QUARANTINED = "quarantined", "Quarantined"
         READY = "ready", "Ready"
+        PUBLISHED = "published", "Published"
         REJECTED = "rejected", "Rejected"
         DELETION_PENDING = "deletion_pending", "Deletion pending"
         DELETED = "deleted", "Deleted"
@@ -174,6 +191,11 @@ class MediaAsset(UUIDTimestampedModel):
         max_length=512,
         blank=True,
     )
+    published_file = models.FileField(
+        upload_to="published/",
+        max_length=512,
+        blank=True,
+    )
     original_filename = models.CharField(max_length=255)
     kind = models.CharField(max_length=12, choices=Kind.choices)
     origin = models.CharField(max_length=12, choices=Origin.choices)
@@ -189,13 +211,21 @@ class MediaAsset(UUIDTimestampedModel):
     metadata = models.JSONField(default=dict, blank=True)
     metadata_schema_version = models.PositiveSmallIntegerField(default=1)
     verified_at = models.DateTimeField(null=True, blank=True)
+    published_at = models.DateTimeField(null=True, blank=True)
     deleted_at = models.DateTimeField(null=True, blank=True)
+    upload_idempotency_key = models.CharField(max_length=128, blank=True, default="")
+    upload_request_hash = models.CharField(max_length=64, blank=True, default="")
 
     class Meta:
         constraints = [
             models.CheckConstraint(
                 condition=Q(size_bytes__gt=0),
                 name="asset_size_positive_ck",
+            ),
+            models.UniqueConstraint(
+                fields=["project", "uploaded_by", "upload_idempotency_key"],
+                condition=~Q(upload_idempotency_key=""),
+                name="asset_upload_idempotency_uniq",
             ),
         ]
         indexes = [
@@ -211,7 +241,7 @@ class MediaAsset(UUIDTimestampedModel):
         ]
 
     def clean(self):
-        if not _ASSET_VERIFICATION_WRITE.get():
+        if not _ASSET_VERIFICATION_WRITE.get() and not _ASSET_PUBLICATION_WRITE.get():
             current = None
             if self.pk and not self._state.adding:
                 current = type(self).objects.filter(pk=self.pk).values(
@@ -222,10 +252,14 @@ class MediaAsset(UUIDTimestampedModel):
             if self.status == self.Status.READY and (
                 self._state.adding
                 or current is None
-                or current["status"] != self.Status.READY
+                or current["status"] != self.Status.QUARANTINED
             ):
                 raise ValidationError(
                     {"status": "Only the asset verification service can mark assets ready."}
+                )
+            if self.status == self.Status.PUBLISHED:
+                raise ValidationError(
+                    {"status": "Only the asset publication service can mark assets published."}
                 )
 
             if current is not None and current["status"] == self.Status.READY:
@@ -243,6 +277,21 @@ class MediaAsset(UUIDTimestampedModel):
                     raise ValidationError(
                         "Verified asset content and metadata cannot be changed directly."
                     )
+            if current is not None and current["status"] == self.Status.PUBLISHED:
+                changed_fields = [
+                    field
+                    for field in _ASSET_VERIFICATION_FIELDS
+                    if (
+                        self.file.name
+                        if field == "file"
+                        else getattr(self, field)
+                    )
+                    != current[field]
+                ]
+                if changed_fields:
+                    raise ValidationError(
+                        "Published asset content and metadata cannot be changed directly."
+                    )
 
         if self.project_id and self.uploaded_by_id:
             if self.uploaded_by_id != self.project.owner_id:
@@ -257,16 +306,25 @@ class MediaAsset(UUIDTimestampedModel):
         max_size = getattr(settings, "VISIONFORGE_MAX_ASSET_BYTES", 268435456)
         if self.size_bytes > max_size:
             raise ValidationError({"size_bytes": "File exceeds the configured upload limit."})
-        if self.status == self.Status.READY:
+        if self.status in {self.Status.READY, self.Status.PUBLISHED}:
             if not self.verified_mime_type or not self.sha256:
                 raise ValidationError(
-                    "Ready assets require verified MIME type and SHA-256 metadata."
+                    "Verified assets require verified MIME type and SHA-256 metadata."
+                )
+        if self.status == self.Status.PUBLISHED:
+            if not self.published_file or not self.published_at:
+                raise ValidationError(
+                    "Published assets require a published file and publication timestamp."
                 )
         if self.sha256 and not re.fullmatch(r"[a-fA-F0-9]{64}", self.sha256):
             raise ValidationError({"sha256": "Must be a 64-character SHA-256 digest."})
         if self.file and not self._is_safe_storage_key(self.file.name):
             raise ValidationError({"file": "Storage key must be relative and normalized."})
-        if self.status == self.Status.DELETED and self.file:
+        if self.published_file and not self._is_safe_storage_key(self.published_file.name):
+            raise ValidationError(
+                {"published_file": "Published storage key must be relative and normalized."}
+            )
+        if self.status == self.Status.DELETED and (self.file or self.published_file):
             raise ValidationError({"file": "Deleted assets cannot retain a storage key."})
         validate_json_object(self.metadata, "metadata")
         if self.metadata_schema_version != 1:

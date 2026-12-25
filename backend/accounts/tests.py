@@ -6,18 +6,17 @@ from django.contrib.auth.models import Group, Permission
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
-from django.test import Client
+from django.test import Client, TestCase
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
-from common.testing import DatabaseTestCase
 from projects.models import VideoProject
 from .models import User, UserProfile
 from .services import anonymize_account
 
 
-class UserAuthenticationTests(DatabaseTestCase):
+class UserAuthenticationTests(TestCase):
     def test_email_is_trimmed_casefolded_and_used_for_login(self):
         user = User.objects.create_user(
             "  VisionForge.User@Example.com ",
@@ -109,7 +108,7 @@ class AuthenticationAPITestMixin:
         self.client = APIClient()
 
 
-class RegistrationAPITests(AuthenticationAPITestMixin, DatabaseTestCase):
+class RegistrationAPITests(AuthenticationAPITestMixin, TestCase):
     def test_registration_normalizes_email_hashes_password_and_creates_profile(self):
         response = self.client.post(
             "/api/v1/auth/register/",
@@ -187,7 +186,7 @@ class RegistrationAPITests(AuthenticationAPITestMixin, DatabaseTestCase):
         self.assertFalse(User.objects.filter(email="attacker@example.com").exists())
 
 
-class LoginAPITests(AuthenticationAPITestMixin, DatabaseTestCase):
+class LoginAPITests(AuthenticationAPITestMixin, TestCase):
     def setUp(self):
         super().setUp()
         self.user = User.objects.create_user(
@@ -244,7 +243,7 @@ class LoginAPITests(AuthenticationAPITestMixin, DatabaseTestCase):
         )
 
 
-class TokenManagementAPITests(AuthenticationAPITestMixin, DatabaseTestCase):
+class TokenManagementAPITests(AuthenticationAPITestMixin, TestCase):
     def setUp(self):
         super().setUp()
         self.user = User.objects.create_user(
@@ -411,7 +410,7 @@ class TokenManagementAPITests(AuthenticationAPITestMixin, DatabaseTestCase):
         self.assertEqual(profile_response.status_code, 401)
 
 
-class CurrentUserAndProfileAPITests(AuthenticationAPITestMixin, DatabaseTestCase):
+class CurrentUserAndProfileAPITests(AuthenticationAPITestMixin, TestCase):
     def setUp(self):
         super().setUp()
         self.user = User.objects.create_user(
@@ -528,7 +527,12 @@ class CurrentUserAndProfileAPITests(AuthenticationAPITestMixin, DatabaseTestCase
         self.assertEqual(profile.display_name, "Original name")
 
 
-class LoginThrottleAPITests(AuthenticationAPITestMixin, DatabaseTestCase):
+class LoginThrottleAPITests(AuthenticationAPITestMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        cache.clear()
+        self.addCleanup(cache.clear)
+
     def test_login_is_rate_limited(self):
         with patch(
             "rest_framework.throttling.ScopedRateThrottle.THROTTLE_RATES",

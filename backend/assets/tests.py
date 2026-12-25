@@ -13,13 +13,13 @@ from django.core.files.base import ContentFile
 from django.core.files.storage import storages
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import CommandError, call_command
-from django.db import transaction
-from django.test import override_settings
+from django.db import IntegrityError, transaction
+from django.conf import settings
+from django.test import RequestFactory, SimpleTestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from accounts.models import User
-from common.testing import DatabaseTestCase
 from generation.models import GenerationJob, PipelineJob
 from generation.services import create_generation_job, create_render_job
 from inference.models import AIModel, AIProvider, ModelVersion, ProviderModel
@@ -44,8 +44,10 @@ from .services import (
     inspect_quarantined_asset,
     process_asset_deletion,
     process_due_asset_deletions,
+    publish_ready_asset,
     purge_expired_project,
     request_asset_deletion,
+    UPLOAD_KIND_MAX_BYTES,
 )
 from assets.management.commands.cleanup_orphaned_uploads import (
     _is_managed_filename,
@@ -61,8 +63,68 @@ IN_MEMORY_STORAGES = {
     },
 }
 
+_MISSING_CONTENT_LENGTH = object()
 
-class MediaAssetTests(DatabaseTestCase):
+
+class AssetUploadRequestLimitMiddlewareTests(SimpleTestCase):
+    path = "/api/v1/projects/12345678123456781234567812345678/assets/"
+
+    def setUp(self):
+        self.factory = RequestFactory()
+
+    def middleware_response(self, content_length=_MISSING_CONTENT_LENGTH):
+        request = self.factory.post(
+            self.path,
+            data=b"",
+            content_type="application/octet-stream",
+        )
+        if content_length is _MISSING_CONTENT_LENGTH:
+            request.META.pop("CONTENT_LENGTH", None)
+        else:
+            request.META["CONTENT_LENGTH"] = content_length
+
+        from django.http import HttpResponse
+
+        from .middleware import AssetUploadRequestLimitMiddleware
+
+        middleware = AssetUploadRequestLimitMiddleware(
+            lambda _request: HttpResponse("downstream", status=204)
+        )
+        return middleware(request)
+
+    def test_missing_empty_and_negative_content_lengths_reach_downstream(self):
+        for content_length in (_MISSING_CONTENT_LENGTH, "", "-1"):
+            with self.subTest(content_length=content_length):
+                response = self.middleware_response(content_length)
+                self.assertEqual(response.status_code, 204)
+
+    def test_valid_content_length_below_and_at_limit_reaches_downstream(self):
+        limit = settings.VISIONFORGE_REQUEST_BODY_LIMIT_BYTES
+        for content_length in ("1", str(limit)):
+            with self.subTest(content_length=content_length):
+                response = self.middleware_response(content_length)
+                self.assertEqual(response.status_code, 204)
+
+    def test_content_length_above_limit_is_rejected(self):
+        limit = settings.VISIONFORGE_REQUEST_BODY_LIMIT_BYTES
+        response = self.middleware_response(str(limit + 1))
+        self.assertEqual(response.status_code, 413)
+
+    def test_invalid_content_lengths_are_rejected(self):
+        for content_length in ("abc", "12.5", "1 2", " "):
+            with self.subTest(content_length=content_length):
+                response = self.middleware_response(content_length)
+                self.assertEqual(response.status_code, 400)
+
+    def test_surrounding_whitespace_is_python_int_conversion_in_direct_middleware_call(self):
+        # This direct middleware call documents Python int() behavior. It does
+        # not establish that whitespace-containing values are valid HTTP
+        # Content-Length headers or safe real-world ingress behavior.
+        response = self.middleware_response(" 123 ")
+        self.assertEqual(response.status_code, 204)
+
+
+class MediaAssetTests(TransactionTestCase):
     def setUp(self):
         super().setUp()
         self._storage_settings = override_settings(STORAGES=IN_MEMORY_STORAGES)
@@ -90,9 +152,7 @@ class MediaAssetTests(DatabaseTestCase):
         )
 
     def create_upload(self, *args, **kwargs):
-        # The rollback-only test harness holds an outer transaction open.
-        with patch("assets.services._assert_upload_transaction_boundary"):
-            return _create_quarantined_upload(*args, **kwargs)
+        return _create_quarantined_upload(*args, **kwargs)
 
     def filesystem_storage_settings(self, location):
         return override_settings(
@@ -1017,7 +1077,7 @@ class MediaAssetTests(DatabaseTestCase):
         self.assertEqual(again.status, AssetDeletionRequest.Status.COMPLETED)
 
 
-class MediaAssetMetadataAPITests(DatabaseTestCase):
+class MediaAssetMetadataAPITests(TransactionTestCase):
     def setUp(self):
         super().setUp()
         self._storage_settings = override_settings(STORAGES=IN_MEMORY_STORAGES)
@@ -1148,17 +1208,16 @@ class MediaAssetMetadataAPITests(DatabaseTestCase):
         pending_asset = self.create_metadata_asset(
             status=MediaAsset.Status.DELETION_PENDING,
         )
-        with patch("assets.services._assert_upload_transaction_boundary"):
-            ready_asset = _create_quarantined_upload(
-                self.project.pk,
-                self.owner,
-                SimpleUploadedFile(
-                    "ready.vtt",
-                    b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nReady\n",
-                    content_type="text/vtt",
-                ),
-                MediaAsset.Kind.SUBTITLE,
-            )
+        ready_asset = _create_quarantined_upload(
+            self.project.pk,
+            self.owner,
+            SimpleUploadedFile(
+                "ready.vtt",
+                b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nReady\n",
+                content_type="text/vtt",
+            ),
+            MediaAsset.Kind.SUBTITLE,
+        )
         ready_asset = inspect_quarantined_asset(ready_asset.pk)
         quarantined_asset = self.create_metadata_asset()
         client = self.authenticated_client(self.owner)
@@ -1284,17 +1343,16 @@ class MediaAssetMetadataAPITests(DatabaseTestCase):
         ):
             self.assertNotIn(forbidden_field, response.data)
 
-        with patch("assets.services._assert_upload_transaction_boundary"):
-            verified_asset = _create_quarantined_upload(
-                self.project.pk,
-                self.owner,
-                SimpleUploadedFile(
-                    "verified.vtt",
-                    b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nCaption\n",
-                    content_type="text/vtt",
-                ),
-                MediaAsset.Kind.SUBTITLE,
-            )
+        verified_asset = _create_quarantined_upload(
+            self.project.pk,
+            self.owner,
+            SimpleUploadedFile(
+                "verified.vtt",
+                b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nCaption\n",
+                content_type="text/vtt",
+            ),
+            MediaAsset.Kind.SUBTITLE,
+        )
         verified_asset = inspect_quarantined_asset(verified_asset.pk)
         verified_response = client.get(
             f"/api/v1/assets/{verified_asset.pk}/"
@@ -1332,25 +1390,149 @@ class MediaAssetMetadataAPITests(DatabaseTestCase):
         client = self.authenticated_client(self.owner)
         path = f"/api/v1/projects/{self.project.pk}/assets/"
 
-        with patch("assets.services._assert_upload_transaction_boundary"):
-            response = client.post(
-                path,
-                {
-                    "file": SimpleUploadedFile(
-                        "upload.png",
-                        b"not verified in this checkpoint",
-                        content_type="text/plain",
-                    ),
-                    "kind": MediaAsset.Kind.IMAGE,
-                },
-                format="multipart",
-            )
+        response = client.post(
+            path,
+            {
+                "file": SimpleUploadedFile(
+                    "upload.png",
+                    b"not verified in this checkpoint",
+                    content_type="text/plain",
+                ),
+                "kind": MediaAsset.Kind.IMAGE,
+            },
+            format="multipart",
+        )
 
         self.assertEqual(response.status_code, 201)
         asset = MediaAsset.objects.get(pk=response.data["id"])
         self.assertEqual(asset.status, MediaAsset.Status.QUARANTINED)
         self.assertEqual(asset.project, self.project)
         self.assertEqual(asset.uploaded_by, self.owner)
+
+    def test_configured_asset_and_request_limits(self):
+        self.assertEqual(UPLOAD_KIND_MAX_BYTES[MediaAsset.Kind.IMAGE], 25 * 1024 * 1024)
+        self.assertEqual(UPLOAD_KIND_MAX_BYTES[MediaAsset.Kind.VIDEO], 256 * 1024 * 1024)
+        self.assertEqual(UPLOAD_KIND_MAX_BYTES[MediaAsset.Kind.AUDIO], 128 * 1024 * 1024)
+        self.assertEqual(UPLOAD_KIND_MAX_BYTES[MediaAsset.Kind.SUBTITLE], 5 * 1024 * 1024)
+
+    def test_kind_limits_accept_exact_boundary_and_reject_one_byte_over(self):
+        limits = {
+            MediaAsset.Kind.IMAGE: 11,
+            MediaAsset.Kind.VIDEO: 12,
+            MediaAsset.Kind.AUDIO: 13,
+            MediaAsset.Kind.SUBTITLE: 14,
+        }
+        extensions = {
+            MediaAsset.Kind.IMAGE: ".png",
+            MediaAsset.Kind.VIDEO: ".mp4",
+            MediaAsset.Kind.AUDIO: ".wav",
+            MediaAsset.Kind.SUBTITLE: ".vtt",
+        }
+        path = f"/api/v1/projects/{self.project.pk}/assets/"
+
+        with patch.dict(UPLOAD_KIND_MAX_BYTES, limits), override_settings(
+            VISIONFORGE_MAX_ASSET_BYTES=1024
+        ):
+            client = self.authenticated_client(self.owner)
+            for kind, limit in limits.items():
+                with self.subTest(kind=kind, boundary="exact"):
+                    response = client.post(
+                        path,
+                        {
+                            "file": SimpleUploadedFile(
+                                f"boundary{extensions[kind]}",
+                                b"x" * limit,
+                                content_type="application/octet-stream",
+                            ),
+                            "kind": kind,
+                        },
+                        format="multipart",
+                    )
+                    self.assertEqual(response.status_code, 201)
+
+                with self.subTest(kind=kind, boundary="one-byte-over"):
+                    response = client.post(
+                        path,
+                        {
+                            "file": SimpleUploadedFile(
+                                f"too-large{extensions[kind]}",
+                                b"x" * (limit + 1),
+                                content_type="application/octet-stream",
+                            ),
+                            "kind": kind,
+                        },
+                        format="multipart",
+                    )
+                    self.assertEqual(response.status_code, 400)
+
+    def test_global_limit_is_effective_minimum_and_boundary_is_enforced(self):
+        path = f"/api/v1/projects/{self.project.pk}/assets/"
+
+        with override_settings(VISIONFORGE_MAX_ASSET_BYTES=9):
+            client = self.authenticated_client(self.owner)
+            exact_response = client.post(
+                path,
+                {
+                    "file": SimpleUploadedFile(
+                        "boundary.png",
+                        b"x" * 9,
+                        content_type="application/octet-stream",
+                    ),
+                    "kind": MediaAsset.Kind.IMAGE,
+                },
+                format="multipart",
+            )
+            self.assertEqual(exact_response.status_code, 201)
+
+            over_response = client.post(
+                path,
+                {
+                    "file": SimpleUploadedFile(
+                        "too-large.png",
+                        b"x" * 10,
+                        content_type="application/octet-stream",
+                    ),
+                    "kind": MediaAsset.Kind.IMAGE,
+                },
+                format="multipart",
+            )
+            self.assertEqual(over_response.status_code, 400)
+
+    def test_upload_without_authentication_is_rejected(self):
+        response = APIClient().post(
+            f"/api/v1/projects/{self.project.pk}/assets/",
+            {
+                "file": SimpleUploadedFile(
+                    "upload.png",
+                    b"data",
+                    content_type="application/octet-stream",
+                ),
+                "kind": MediaAsset.Kind.IMAGE,
+            },
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 401)
+
+    def test_upload_with_empty_filename_is_rejected(self):
+        # Runtime multipart parser behavior is not established in this
+        # read-only phase. An empty filename may be omitted and surface as a
+        # missing-file error, or be parsed and rejected as an empty filename.
+        # This test intentionally asserts only the existing 400 outcome and
+        # does not claim to distinguish those cases.
+        client = self.authenticated_client(self.owner)
+        response = client.post(
+            f"/api/v1/projects/{self.project.pk}/assets/",
+            {
+                "file": SimpleUploadedFile(
+                    "",
+                    b"data",
+                    content_type="application/octet-stream",
+                ),
+                "kind": MediaAsset.Kind.IMAGE,
+            },
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 400)
 
     def test_multipart_upload_rejects_invalid_requests_and_project_states(self):
         client = self.authenticated_client(self.owner)
@@ -1412,19 +1594,18 @@ class MediaAssetMetadataAPITests(DatabaseTestCase):
             slug="archived-upload-project",
             status=VideoProject.Status.ARCHIVED,
         )
-        with patch("assets.services._assert_upload_transaction_boundary"):
-            archived_response = client.post(
-                f"/api/v1/projects/{archived_project.pk}/assets/",
-                {
-                    "file": SimpleUploadedFile(
-                        "upload.png",
-                        b"data",
-                        content_type="text/plain",
-                    ),
-                    "kind": MediaAsset.Kind.IMAGE,
-                },
-                format="multipart",
-            )
+        archived_response = client.post(
+            f"/api/v1/projects/{archived_project.pk}/assets/",
+            {
+                "file": SimpleUploadedFile(
+                    "upload.png",
+                    b"data",
+                    content_type="text/plain",
+                ),
+                "kind": MediaAsset.Kind.IMAGE,
+            },
+            format="multipart",
+        )
 
         foreign_project = VideoProject.objects.create(
             owner=self.other_user,
@@ -1536,3 +1717,200 @@ class MediaAssetMetadataAPITests(DatabaseTestCase):
         self.assertEqual(duplicate_files.status_code, 400)
         self.assertEqual(extra_named_file.status_code, 400)
         self.assertEqual(duplicate_kind.status_code, 400)
+
+    def test_upload_idempotency_replay_conflict_and_invalid_key(self):
+        client = self.authenticated_client(self.owner)
+        path = f"/api/v1/projects/{self.project.pk}/assets/"
+        payload_bytes = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nIdempotent\n"
+
+        first = client.post(
+            path,
+            {
+                "file": SimpleUploadedFile("cap.vtt", payload_bytes, content_type="text/vtt"),
+                "kind": MediaAsset.Kind.SUBTITLE,
+            },
+            format="multipart",
+            HTTP_IDEMPOTENCY_KEY="upload-key-1",
+        )
+        replay = client.post(
+            path,
+            {
+                "file": SimpleUploadedFile("cap.vtt", payload_bytes, content_type="text/vtt"),
+                "kind": MediaAsset.Kind.SUBTITLE,
+            },
+            format="multipart",
+            HTTP_IDEMPOTENCY_KEY="upload-key-1",
+        )
+        conflict = client.post(
+            path,
+            {
+                "file": SimpleUploadedFile("cap.vtt", b"WEBVTT\n\nDifferent\n", content_type="text/vtt"),
+                "kind": MediaAsset.Kind.SUBTITLE,
+            },
+            format="multipart",
+            HTTP_IDEMPOTENCY_KEY="upload-key-1",
+        )
+        invalid_key = client.post(
+            path,
+            {
+                "file": SimpleUploadedFile("cap.vtt", payload_bytes, content_type="text/vtt"),
+                "kind": MediaAsset.Kind.SUBTITLE,
+            },
+            format="multipart",
+            HTTP_IDEMPOTENCY_KEY="bad key!",
+        )
+
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(first.data["id"], replay.data["id"])
+        self.assertEqual(conflict.status_code, 400)
+        self.assertEqual(invalid_key.status_code, 400)
+
+    def test_verify_and_publish_are_separate_guarded_stages(self):
+        client = self.authenticated_client(self.owner)
+        other_client = self.authenticated_client(self.other_user)
+        upload = client.post(
+            f"/api/v1/projects/{self.project.pk}/assets/",
+            {
+                "file": SimpleUploadedFile(
+                    "cap.vtt",
+                    b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nStage\n",
+                    content_type="text/vtt",
+                ),
+                "kind": MediaAsset.Kind.SUBTITLE,
+            },
+            format="multipart",
+        )
+        self.assertEqual(upload.status_code, 201)
+        asset_id = upload.data["id"]
+
+        # Cannot publish while still QUARANTINED
+        early_publish = client.post(f"/api/v1/assets/{asset_id}/publish/")
+        self.assertEqual(early_publish.status_code, 400)
+
+        # Non-owner cannot verify or publish
+        self.assertEqual(other_client.post(f"/api/v1/assets/{asset_id}/verify/").status_code, 404)
+
+        verified = client.post(f"/api/v1/assets/{asset_id}/verify/")
+        self.assertEqual(verified.status_code, 200)
+        self.assertEqual(verified.data["status"], MediaAsset.Status.READY)
+        self.assertNotIn("published_at", verified.data)
+
+        published = client.post(f"/api/v1/assets/{asset_id}/publish/")
+        self.assertEqual(published.status_code, 200)
+        self.assertEqual(published.data["status"], MediaAsset.Status.PUBLISHED)
+        self.assertIn("published_at", published.data)
+
+        asset = MediaAsset.objects.get(pk=asset_id)
+        self.assertTrue(asset.published_file.name.startswith(f"published/{self.project.pk}/"))
+        self.assertTrue(asset.published_file.storage.exists(asset.published_file.name))
+
+    def test_deleting_published_asset_cleans_staged_and_published_files(self):
+        client = self.authenticated_client(self.owner)
+        upload = client.post(
+            f"/api/v1/projects/{self.project.pk}/assets/",
+            {
+                "file": SimpleUploadedFile(
+                    "cap.vtt",
+                    b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nDelete\n",
+                    content_type="text/vtt",
+                ),
+                "kind": MediaAsset.Kind.SUBTITLE,
+            },
+            format="multipart",
+        )
+        asset_id = upload.data["id"]
+        self.assertEqual(client.post(f"/api/v1/assets/{asset_id}/verify/").status_code, 200)
+        self.assertEqual(client.post(f"/api/v1/assets/{asset_id}/publish/").status_code, 200)
+
+        asset = MediaAsset.objects.get(pk=asset_id)
+        staged_key = asset.file.name
+        published_key = asset.published_file.name
+        storage = asset.file.storage
+
+        request_asset_deletion(asset.pk, self.owner)
+        self.assertEqual(process_due_asset_deletions(), 2)
+
+        asset.refresh_from_db()
+        self.assertEqual(asset.status, MediaAsset.Status.DELETED)
+        self.assertFalse(asset.file)
+        self.assertFalse(asset.published_file)
+        self.assertFalse(storage.exists(staged_key))
+        self.assertFalse(storage.exists(published_key))
+
+    def test_concurrent_idempotency_integrity_error_cleans_losing_storage_file(self):
+        payload_bytes = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nRace\n"
+        winning_asset = _create_quarantined_upload(
+            self.project.pk,
+            self.owner,
+            SimpleUploadedFile("cap.vtt", payload_bytes, content_type="text/vtt"),
+            MediaAsset.Kind.SUBTITLE,
+            idempotency_key="race-key-1",
+        )
+        storage = winning_asset.file.storage
+        original_filter = MediaAsset.objects.filter
+        calls = {"count": 0}
+
+        def simulate_race_miss(*args, **kwargs):
+            if "upload_idempotency_key" in kwargs and calls["count"] == 0:
+                calls["count"] += 1
+                return MediaAsset.objects.none()
+            return original_filter(*args, **kwargs)
+
+        with patch.object(
+            MediaAsset.objects,
+            "filter",
+            side_effect=simulate_race_miss,
+        ), patch.object(
+            MediaAsset,
+            "save",
+            side_effect=IntegrityError("duplicate idempotency key"),
+        ):
+            replayed = _create_quarantined_upload(
+                self.project.pk,
+                self.owner,
+                SimpleUploadedFile("cap.vtt", payload_bytes, content_type="text/vtt"),
+                MediaAsset.Kind.SUBTITLE,
+                idempotency_key="race-key-1",
+            )
+
+        self.assertEqual(replayed.pk, winning_asset.pk)
+        self.assertTrue(storage.exists(winning_asset.file.name))
+
+    def test_orphan_cleanup_recovers_orphaned_published_files_only(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with override_settings(
+                STORAGES={
+                    "default": {
+                        "BACKEND": "django.core.files.storage.FileSystemStorage",
+                        "OPTIONS": {"location": temp_dir},
+                    },
+                    "staticfiles": {
+                        "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
+                    },
+                }
+            ):
+                asset = _create_quarantined_upload(
+                    self.project.pk,
+                    self.owner,
+                    SimpleUploadedFile(
+                        "cap.vtt",
+                        b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nKeep\n",
+                        content_type="text/vtt",
+                    ),
+                    MediaAsset.Kind.SUBTITLE,
+                )
+                asset = inspect_quarantined_asset(asset.pk)
+                asset = publish_ready_asset(asset.pk)
+
+                storage = asset.published_file.storage
+                orphan_key = f"published/{self.project.pk}/{'b' * 32}.vtt"
+                actual_orphan = storage.save(orphan_key, SimpleUploadedFile("o.vtt", b"orphan"))
+                orphan_path = Path(storage.path(actual_orphan))
+                old_time = time.time() - (48 * 3600)
+                os.utime(orphan_path, (old_time, old_time))
+
+                call_command("cleanup_orphaned_uploads", "--delete")
+
+                self.assertFalse(storage.exists(actual_orphan))
+                self.assertTrue(storage.exists(asset.published_file.name))

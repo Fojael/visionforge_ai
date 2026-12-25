@@ -58,6 +58,7 @@ class MediaAssetMetadataSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
             "verified_at",
+            "published_at",
         )
         read_only_fields = fields
 
@@ -65,4 +66,6 @@ class MediaAssetMetadataSerializer(serializers.ModelSerializer):
         representation = super().to_representation(instance)
         if not instance.verified_mime_type:
             representation.pop("verified_mime_type")
+        if instance.published_at is None:
+            representation.pop("published_at")
         return representation
