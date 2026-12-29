@@ -237,6 +237,24 @@ VISIONFORGE_PROJECT_RETENTION_DAYS = positive_integer_setting(
     "VISIONFORGE_PROJECT_RETENTION_DAYS", 30
 )
 FFPROBE_BINARY = os.getenv("FFPROBE_BINARY", "ffprobe")
+STABLE_DIFFUSION_CPP_BINARY = os.getenv(
+    "STABLE_DIFFUSION_CPP_BINARY",
+    r"D:\VisionForgeAI\runtime\stable-diffusion.cpp\master-1352-400a530\sd-cli.exe",
+)
+STABLE_DIFFUSION_CPP_BACKEND = os.getenv("STABLE_DIFFUSION_CPP_BACKEND", "cpu")
+STABLE_DIFFUSION_CPP_MODEL = os.getenv(
+    "STABLE_DIFFUSION_CPP_MODEL",
+    r"D:\VisionForgeAI\models\sdxs-512-tinySDdistilled_Q8_0.gguf",
+)
+STABLE_DIFFUSION_CPP_TIMEOUT_SECONDS = positive_integer_setting(
+    "STABLE_DIFFUSION_CPP_TIMEOUT_SECONDS", 900
+)
+STABLE_DIFFUSION_CPP_MAX_DIMENSION = positive_integer_setting(
+    "STABLE_DIFFUSION_CPP_MAX_DIMENSION", 512
+)
+STABLE_DIFFUSION_CPP_MAX_STEPS = positive_integer_setting(
+    "STABLE_DIFFUSION_CPP_MAX_STEPS", 4
+)
 
 # Upload handling thresholds are not a substitute for web-server/reverse-proxy
 # limits. The application middleware permits 256 MiB plus 16 MiB multipart

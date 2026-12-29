@@ -155,3 +155,35 @@ class ProviderConfigurationTests(TestCase):
                 select_default_local_deployment(mode="text_to_video").pk,
                 light_dep.pk,
             )
+
+    def test_ffmpeg_preview_is_not_available_for_image_generation(self):
+        provider = AIProvider.objects.create(
+            name="Local preview",
+            slug="local-preview-image-check",
+            adapter_key="local_ffmpeg",
+            execution_mode=AIProvider.ExecutionMode.LOCAL,
+            cost_policy=AIProvider.CostPolicy.NO_COST,
+            is_active=True,
+        )
+        model = AIModel.objects.create(name="Preview image task", family="preview")
+        version = ModelVersion.objects.create(
+            model=model,
+            version="1",
+            license_name="Test license",
+            supported_tasks=["image_generation"],
+        )
+        deployment = ProviderModel.objects.create(
+            provider=provider,
+            model_version=version,
+            external_model_id="preview-image-task",
+            is_enabled=True,
+        )
+
+        with patch("inference.adapters.shutil.which", return_value="ffmpeg"):
+            available, reason = check_deployment_availability(
+                deployment,
+                mode="image_generation",
+            )
+
+        self.assertFalse(available)
+        self.assertIn("adapter does not support image_generation", reason)

@@ -82,6 +82,7 @@ class GenerationJobQuerySet(ProtectedWriteQuerySet):
             "provider_model",
             "provider_model_id",
             "settings_snapshot",
+            "resolved_prompt",
             "deployment_snapshot",
             "paid_usage_authorized_at",
         }
@@ -383,6 +384,7 @@ class GenerationJob(UUIDTimestampedModel):
     )
     settings_snapshot = models.JSONField(default=dict, blank=True)
     settings_schema_version = models.PositiveSmallIntegerField(default=1)
+    resolved_prompt = models.TextField(blank=True, default="")
     deployment_snapshot = models.JSONField(default=dict)
     deployment_schema_version = models.PositiveSmallIntegerField(default=1)
     paid_usage_authorized_at = models.DateTimeField(null=True, blank=True)
@@ -504,6 +506,7 @@ class GenerationJob(UUIDTimestampedModel):
                     "prompt_revision_id",
                     "provider_model_id",
                     "settings_snapshot",
+                    "resolved_prompt",
                     "deployment_snapshot",
                     "paid_usage_authorized_at",
                 )
@@ -641,6 +644,7 @@ class GenerationHistory(UUIDTimestampedModel):
         REQUESTED = "requested", "Requested"
         RETRIED = "retried", "Retried"
         CANCELLED = "cancelled", "Cancelled"
+        COMPLETED = "completed", "Completed"
         OUTPUT_SELECTED = "output_selected", "Output selected"
         PROMPT_REVISED = "prompt_revised", "Prompt revised"
 

@@ -17,6 +17,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from projects.models import Scene, VideoProject
+from projects.story_ingestion import StoryImportError, extract_story
 from .models import (
     AssetDeletionRequest,
     AudioAsset,
@@ -41,6 +42,7 @@ UPLOAD_KIND_MAX_BYTES = {
     MediaAsset.Kind.VIDEO: 256 * 1024 * 1024,
     MediaAsset.Kind.AUDIO: 128 * 1024 * 1024,
     MediaAsset.Kind.SUBTITLE: 5 * 1024 * 1024,
+    MediaAsset.Kind.DOCUMENT: 10 * 1024 * 1024,
 }
 
 
@@ -73,6 +75,12 @@ VERIFIED_MIME_TYPES = {
         "audio/x-m4a",
     },
     MediaAsset.Kind.SUBTITLE: {"text/vtt", "application/x-subrip"},
+    MediaAsset.Kind.DOCUMENT: {
+        "text/plain",
+        "application/epub+zip",
+        "application/pdf",
+        "application/vnd.comicbook+zip",
+    },
 }
 
 
@@ -300,17 +308,30 @@ def persist_generated_asset(
                     upload_idempotency_key=correlation_key,
                 )
                 asset.full_clean()
-                storage_write_started = True
                 generated_name = asset.file.field.generate_filename(asset, filename)
                 storage = asset.file.storage
                 candidate_existed = storage.exists(generated_name)
-                try:
-                    asset.file.save(filename, uploaded_file, save=False)
-                    storage_key = asset.file.name
-                except Exception:
-                    if not candidate_existed and storage.exists(generated_name):
-                        storage_key = generated_name
-                    raise
+                if correlation_key and candidate_existed:
+                    asset.file = generated_name
+                else:
+                    storage_write_started = True
+                    try:
+                        asset.file.save(filename, uploaded_file, save=False)
+                        if correlation_key:
+                            if asset.file.name != generated_name:
+                                raise ValidationError(
+                                    "Correlated generated storage key could not be allocated safely."
+                                )
+                        else:
+                            storage_key = asset.file.name
+                    except Exception:
+                        if (
+                            not correlation_key
+                            and not candidate_existed
+                            and storage.exists(generated_name)
+                        ):
+                            storage_key = generated_name
+                        raise
                 asset.save(using=UPLOAD_DB_ALIAS)
         except IntegrityError:
             if asset is not None and storage_key:
@@ -454,6 +475,8 @@ def inspect_quarantined_asset(asset_id):
         raise ValidationError("Stored media is missing; verification cannot complete.")
     if asset.kind == MediaAsset.Kind.SUBTITLE:
         detected_mime_type, sha256, metadata = _inspect_subtitle(asset)
+    elif asset.kind == MediaAsset.Kind.DOCUMENT:
+        detected_mime_type, sha256, metadata = _inspect_document(asset)
     else:
         detected_mime_type, sha256, metadata = _inspect_with_ffprobe(asset)
     return _mark_asset_verified(
@@ -461,6 +484,41 @@ def inspect_quarantined_asset(asset_id):
         detected_mime_type=detected_mime_type,
         sha256=sha256,
         metadata=metadata,
+    )
+
+
+def _inspect_document(asset):
+    if asset.size_bytes > 10 * 1024 * 1024:
+        raise ValidationError("Story documents may not exceed 10 MiB.")
+    with asset.file.open("rb") as source:
+        content = source.read(asset.size_bytes + 1)
+    if len(content) != asset.size_bytes:
+        raise ValidationError("Stored document size does not match its metadata.")
+    try:
+        extracted = extract_story(
+            asset.original_filename,
+            content,
+            include_page_bytes=False,
+        )
+    except StoryImportError as exc:
+        raise ValidationError(
+            "The stored document failed format validation."
+        ) from exc
+    mime_types = {
+        "text": "text/plain",
+        "epub": "application/epub+zip",
+        "pdf": "application/pdf",
+        "cbz": "application/vnd.comicbook+zip",
+    }
+    return (
+        mime_types[extracted.source_type],
+        hashlib.sha256(content).hexdigest(),
+        {
+            "source_format": extracted.source_type,
+            "provenance_entry_count": len(extracted.provenance),
+            "page_count": len(extracted.pages) or None,
+            "ocr_required": extracted.requires_ocr,
+        },
     )
 
 
@@ -679,58 +737,59 @@ def publish_ready_asset(asset_id):
         raise ValidationError("Source media is missing; publication cannot complete.")
 
     storage = asset.file.storage
-    if asset.sha256:
-        digest = hashlib.sha256()
-        with asset.file.open("rb") as source:
-            while True:
-                chunk = source.read(1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-        if digest.hexdigest() != asset.sha256:
-            raise ValidationError(
-                "Source media integrity check failed; publication cannot complete."
-            )
+    if not asset.sha256:
+        raise ValidationError(
+            "A verified SHA-256 digest is required before publication."
+        )
+    digest = hashlib.sha256()
+    with asset.file.open("rb") as source:
+        while True:
+            chunk = source.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    if digest.hexdigest() != asset.sha256:
+        raise ValidationError(
+            "Source media integrity check failed; publication cannot complete."
+        )
 
     suffix = PurePosixPath(asset.file.name).suffix.lower()
     published_key = f"published/{asset.project_id}/{asset.pk.hex}{suffix}"
-    with asset.file.open("rb") as source:
-        saved_key = storage.save(published_key, File(source))
+    if storage.exists(published_key):
+        published_digest = hashlib.sha256()
+        with storage.open(published_key, "rb") as existing_published:
+            while True:
+                chunk = existing_published.read(1024 * 1024)
+                if not chunk:
+                    break
+                published_digest.update(chunk)
+        if published_digest.hexdigest() != asset.sha256:
+            raise ValidationError(
+                "An existing publication conflicts with the verified source."
+            )
+    else:
+        with asset.file.open("rb") as source:
+            saved_key = storage.save(published_key, File(source))
+        if saved_key != published_key:
+            raise ValidationError(
+                "Published storage key could not be allocated safely."
+            )
 
-    if saved_key != published_key:
-        # Storage backends may normalize or deconflict keys. Never claim success
-        # unless the exact intended published namespace key is recoverable.
-        if storage.exists(saved_key):
-            storage.delete(saved_key)
-        raise ValidationError("Published storage key could not be allocated safely.")
-
+    asset.published_file.name = published_key
+    asset.status = MediaAsset.Status.PUBLISHED
+    asset.published_at = timezone.now()
+    token = _ASSET_PUBLICATION_WRITE.set(True)
     try:
-        asset.published_file.name = saved_key
-        asset.status = MediaAsset.Status.PUBLISHED
-        asset.published_at = timezone.now()
-        token = _ASSET_PUBLICATION_WRITE.set(True)
-        try:
-            asset.save(
-                update_fields=[
-                    "published_file",
-                    "status",
-                    "published_at",
-                    "updated_at",
-                ]
-            )
-        finally:
-            _ASSET_PUBLICATION_WRITE.reset(token)
-    except Exception:
-        try:
-            if storage.exists(saved_key):
-                storage.delete(saved_key)
-        except Exception:
-            logger.exception(
-                "Failed to clean up published media after database publication failure "
-                "(asset_id=%s).",
-                asset.pk,
-            )
-        raise
+        asset.save(
+            update_fields=[
+                "published_file",
+                "status",
+                "published_at",
+                "updated_at",
+            ]
+        )
+    finally:
+        _ASSET_PUBLICATION_WRITE.reset(token)
     return asset
 
 

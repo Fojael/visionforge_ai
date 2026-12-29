@@ -1,7 +1,7 @@
 from rest_framework import serializers
 
 from .models import AIProvider, ProviderModel
-from .services import check_deployment_availability
+from .services import get_deployment_availability
 
 
 class AIProviderSerializer(serializers.ModelSerializer):
@@ -28,6 +28,7 @@ class ProviderModelSerializer(serializers.ModelSerializer):
     supported_tasks = serializers.JSONField(source="model_version.supported_tasks", read_only=True)
     minimum_vram_mb = serializers.IntegerField(source="model_version.minimum_vram_mb", read_only=True)
     available = serializers.SerializerMethodField()
+    availability_code = serializers.SerializerMethodField()
     availability_reason = serializers.SerializerMethodField()
 
     class Meta:
@@ -44,14 +45,24 @@ class ProviderModelSerializer(serializers.ModelSerializer):
             "minimum_vram_mb",
             "is_enabled",
             "available",
+            "availability_code",
             "availability_reason",
         )
         read_only_fields = fields
 
+    def _availability(self, obj):
+        cache = getattr(self, "_availability_cache", None)
+        if cache is None:
+            cache = self._availability_cache = {}
+        if obj.pk not in cache:
+            cache[obj.pk] = get_deployment_availability(obj)
+        return cache[obj.pk]
+
     def get_available(self, obj):
-        available, _ = check_deployment_availability(obj)
-        return available
+        return self._availability(obj)[0]
+
+    def get_availability_code(self, obj):
+        return self._availability(obj)[1]
 
     def get_availability_reason(self, obj):
-        _available, reason = check_deployment_availability(obj)
-        return reason
+        return self._availability(obj)[2]

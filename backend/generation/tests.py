@@ -639,6 +639,109 @@ class LocalGenerationPipelineTests(TransactionTestCase):
         self.assertEqual(final_job.generation_details.clips.count(), 0)
         self.assertFalse(AssetDeletionRequest.objects.exists())
 
+    def test_image_generation_persistence_failure_does_not_succeed(self):
+        import struct
+        import zlib
+
+        from generation.services import (
+            claim_next_generation_job,
+            execute_generation_job,
+            submit_generation_job,
+        )
+        from inference.adapters import InferenceResult
+
+        def png_chunk(chunk_type, data):
+            checksum = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+            return (
+                struct.pack(">I", len(data))
+                + chunk_type
+                + data
+                + struct.pack(">I", checksum)
+            )
+
+        width = height = 512
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n"
+            + png_chunk(
+                b"IHDR",
+                struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0),
+            )
+            + png_chunk(b"IDAT", zlib.compress((b"\x00" + bytes(width)) * height))
+            + png_chunk(b"IEND", b"")
+        )
+
+        self.model_version.supported_tasks = [
+            *self.model_version.supported_tasks,
+            "image_generation",
+        ]
+        self.model_version.save()
+        self.provider.adapter_key = "local_stable_diffusion_cpp"
+        self.provider.save()
+
+        class FakeImageAdapter:
+            def execute(self, **_kwargs):
+                return InferenceResult(
+                    file_bytes=png_bytes,
+                    filename="generated.png",
+                    kind="image",
+                    content_type="image/png",
+                    width=width,
+                    height=height,
+                )
+
+        with patch(
+            "generation.services.check_deployment_availability",
+            return_value=(True, ""),
+        ), patch(
+            "generation.services.get_deployment_availability",
+            return_value=(True, "", ""),
+        ), patch(
+            "generation.services.get_local_adapter",
+            return_value=FakeImageAdapter(),
+        ), patch(
+            "generation.services.persist_generated_asset",
+            side_effect=OSError("storage unavailable"),
+        ) as persist_generated_asset:
+            job, _, replayed = submit_generation_job(
+                project_id=self.project.pk,
+                requester=self.owner,
+                prompt_revision_id=self.prompt.pk,
+                provider_model_id=self.deployment.pk,
+                mode=GenerationJob.Mode.IMAGE_GENERATION,
+                settings_snapshot={"width": 512, "height": 512, "steps": 1},
+                idempotency_key="image-gen-once",
+            )
+            replay, _, was_replayed = submit_generation_job(
+                project_id=self.project.pk,
+                requester=self.owner,
+                prompt_revision_id=self.prompt.pk,
+                provider_model_id=self.deployment.pk,
+                mode=GenerationJob.Mode.IMAGE_GENERATION,
+                settings_snapshot={"width": 512, "height": 512, "steps": 1},
+                idempotency_key="image-gen-once",
+            )
+            self.assertFalse(replayed)
+            self.assertTrue(was_replayed)
+            self.assertEqual(replay.pk, job.pk)
+            with self.assertRaises(ValidationError):
+                submit_generation_job(
+                    project_id=self.project.pk,
+                    requester=self.owner,
+                    prompt_revision_id=self.prompt.pk,
+                    provider_model_id=self.deployment.pk,
+                    mode=GenerationJob.Mode.IMAGE_GENERATION,
+                    settings_snapshot={"width": 448, "height": 512, "steps": 1},
+                    idempotency_key="image-gen-once",
+                )
+            claimed = claim_next_generation_job()
+            self.assertEqual(claimed.pk, job.pk)
+            completed = execute_generation_job(job.pk)
+
+        self.assertEqual(completed.status, PipelineJob.Status.FAILED)
+        self.assertEqual(completed.error_code, "output_persistence_failed")
+        self.assertEqual(persist_generated_asset.call_count, 1)
+        self.assertEqual(completed.generation_details.clips.count(), 0)
+
     def test_reconcile_completes_running_job_with_published_clip(self):
         from assets.models import GeneratedClip, MediaAsset
         from generation.services import (

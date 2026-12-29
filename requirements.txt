@@ -4,6 +4,7 @@ djangorestframework==3.16.1
 djangorestframework-simplejwt==5.5.1
 psycopg==3.3.9
 psycopg-binary==3.3.9
+pypdf==6.21.4
 PyJWT==2.15.1
 python-dotenv==1.2.4
 sqlparse==0.6.1

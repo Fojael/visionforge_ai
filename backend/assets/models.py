@@ -1,4 +1,5 @@
 from contextvars import ContextVar
+import hashlib
 import re
 import uuid
 from pathlib import PurePosixPath, PureWindowsPath
@@ -98,6 +99,11 @@ class GeneratedClipQuerySet(ProtectedWriteQuerySet):
             "scene_id",
             "asset",
             "asset_id",
+            "is_selected",
+            "review_status",
+            "reviewed_at",
+            "reviewed_by",
+            "reviewed_by_id",
         }
     )
     protected_update_message = (
@@ -144,11 +150,22 @@ ALLOWED_EXTENSIONS = {
     "video": {".mp4", ".mov", ".webm", ".mkv"},
     "audio": {".mp3", ".wav", ".ogg", ".flac", ".m4a"},
     "subtitle": {".srt", ".vtt"},
+    "document": {".txt", ".epub", ".pdf", ".cbz"},
 }
 
 
 def asset_upload_to(instance, filename):
     extension = PurePosixPath(filename.replace("\\", "/")).suffix.lower()
+    if (
+        instance.origin == "generated"
+        and instance.upload_idempotency_key
+    ):
+        identity = (
+            f"{instance.project_id}:{instance.uploaded_by_id}:"
+            f"{instance.upload_idempotency_key}"
+        )
+        digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        return f"{instance.project_id}/generated/{digest}{extension}"
     return f"{instance.project_id}/{uuid.uuid4().hex}{extension}"
 
 
@@ -160,6 +177,7 @@ class MediaAsset(UUIDTimestampedModel):
         VIDEO = "video", "Video"
         AUDIO = "audio", "Audio"
         SUBTITLE = "subtitle", "Subtitle"
+        DOCUMENT = "document", "Document"
 
     class Origin(models.TextChoices):
         UPLOAD = "upload", "User upload"
@@ -423,6 +441,12 @@ class SceneAsset(UUIDTimestampedModel):
 
 class GeneratedClip(UUIDTimestampedModel):
     objects = GeneratedClipQuerySet.as_manager()
+
+    class ReviewStatus(models.TextChoices):
+        PENDING = "pending", "Pending review"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+
     generation_job = models.ForeignKey(
         "generation.GenerationJob",
         on_delete=models.CASCADE,
@@ -445,6 +469,19 @@ class GeneratedClip(UUIDTimestampedModel):
     width = models.PositiveIntegerField(null=True, blank=True)
     height = models.PositiveIntegerField(null=True, blank=True)
     is_selected = models.BooleanField(default=False)
+    review_status = models.CharField(
+        max_length=12,
+        choices=ReviewStatus.choices,
+        default=ReviewStatus.PENDING,
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reviewed_generated_clips",
+    )
 
     class Meta:
         constraints = [
@@ -461,6 +498,25 @@ class GeneratedClip(UUIDTimestampedModel):
                 condition=Q(take_number__gt=0),
                 name="generated_clip_take_positive_ck",
             ),
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        review_status="pending",
+                        reviewed_at__isnull=True,
+                        is_selected=False,
+                    )
+                    | Q(
+                        review_status="approved",
+                        reviewed_at__isnull=False,
+                    )
+                    | Q(
+                        review_status="rejected",
+                        reviewed_at__isnull=False,
+                        is_selected=False,
+                    )
+                ),
+                name="generated_clip_review_state_ck",
+            ),
         ]
         indexes = [
             models.Index(
@@ -470,13 +526,36 @@ class GeneratedClip(UUIDTimestampedModel):
         ]
 
     def clean(self):
+        if self.is_selected and self.review_status != self.ReviewStatus.APPROVED:
+            raise ValidationError(
+                {"is_selected": "Only approved image revisions can be selected."}
+            )
+        if (
+            self.review_status
+            in {self.ReviewStatus.APPROVED, self.ReviewStatus.REJECTED}
+            and self.reviewed_at is None
+        ):
+            raise ValidationError(
+                {"reviewed_at": "Reviewed images require a review timestamp."}
+            )
         if self.asset_id:
             validate_verified_asset(self.asset, "asset")
-            if self.asset.kind != MediaAsset.Kind.VIDEO:
-                raise ValidationError({"asset": "Generated clips must be video assets."})
+            expected_kind = (
+                MediaAsset.Kind.IMAGE
+                if (
+                    self.generation_job_id
+                    and self.generation_job.mode
+                    == self.generation_job.Mode.IMAGE_GENERATION
+                )
+                else MediaAsset.Kind.VIDEO
+            )
+            if self.asset.kind != expected_kind:
+                raise ValidationError(
+                    {"asset": "Generated media kind must match the generation mode."}
+                )
             if self.asset.origin != MediaAsset.Origin.GENERATED:
                 raise ValidationError(
-                    {"asset": "Generated clips must use generated media assets."}
+                    {"asset": "Generated outputs must use generated media assets."}
                 )
         if self.scene_id and self.generation_job_id:
             if (

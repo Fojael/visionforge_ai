@@ -341,3 +341,109 @@ No current-prompt endpoint is implemented because `PromptRevision` has no unambi
 - `manage.py makemigrations --check --dry-run`: passed with no pending model changes.
 - `pip check`: passed.
 - Active database: `visionforge_ai`; read-only counts: `users = 0`, `projects = 0`, `prompt revisions = 0`.
+
+## Phase 3.5.5.4 — Local neural image generation
+
+The local `local_stable_diffusion_cpp` provider adapter runs the stable-diffusion.cpp CLI and returns generated PNG bytes to the existing durable asset pipeline. The FFmpeg preview adapter remains separate. Cloud providers are not selected as a fallback.
+
+The approved CPU runtime and model are installed outside the repository at `D:\VisionForgeAI\runtime\stable-diffusion.cpp\master-1352-400a530\sd-cli.exe` and `D:\VisionForgeAI\models\sdxs-512-tinySDdistilled_Q8_0.gguf`. `STABLE_DIFFUSION_CPP_BINARY` and `STABLE_DIFFUSION_CPP_MODEL` provide explicit configurable paths and preserve environment overrides. The Windows CPU archive SHA-256 is `3e33a8c40f7527dcf2a9e0942f44df200529badc1ba7e747c3bc023dcd7e4be0`; the model is 682,847,200 bytes with SHA-256 `409ab23582ee074c6b9d5395784fc0741b0599fb9d138686c69087c71678eb6a`. Use 512x512, one step, and guidance scale 1 for this model. The default generation cap is 512 pixels and four steps; a deployment can raise the dimension cap up to 1024 and steps up to 50. `STABLE_DIFFUSION_CPP_BACKEND` defaults to CPU and also accepts `cuda0` or `vulkan0`; `STABLE_DIFFUSION_CPP_TIMEOUT_SECONDS` sets the subprocess timeout.
+
+The Windows CPU prebuilt reports commit `400a530`. A real 512x512, one-step CPU generation completed in 27.12 seconds and produced `D:\VisionForgeAI\outputs\visionforge-phase-3.5.5.4-smoke.png` (650,943 bytes); PNG chunks, CRCs, decompressed image data, and nonzero dimensions were verified. Windows process counters reported a 713.7 MiB peak working set and 941.0 MiB sampled maximum private usage. This validates the adapter and local runtime/model, not database-backed worker persistence; PostgreSQL was not accessed.
+
+## Phase 3.5.5.5 — Local runtime diagnostics and operational readiness
+
+`inference.local_image_runtime` provides reusable configuration validation, runtime/model accessibility checks, a non-generative CLI compatibility probe, typed runtime/timeout/output errors, and PNG structure/data validation. Runtime readiness requires an accessible Windows executable, an accessible nonempty model (and a valid GGUF header for `.gguf` files), valid configured backend/limits, and the CLI options used by the adapter. Diagnostics return safe reason codes such as `runtime_unavailable`, `model_unavailable`, `incompatible_cli`, `runtime_timeout`, `runtime_process_failure`, and `invalid_configuration`; public reasons do not include configured absolute paths.
+
+Provider deployment discovery now includes a cached per-serialization availability result and an `availability_code`. The local neural adapter is selected only for image-generation work; FFmpeg remains limited to its separate preview/video tasks. The worker preserves its existing lifecycle, cancellation, correlation/idempotency recovery, and durable asset publication path; structured local runtime failures now retain their specific error codes. Ordinary startup and health checks do not run the diagnostic or generate images.
+
+From `backend\`, run the database-free, non-generative diagnostic:
+
+```powershell
+python manage.py diagnose_local_image_runtime
+```
+
+It checks the explicitly configured executable/model and invokes only `sd-cli.exe --help`; it does not load model weights, query the database, or generate an image. To deliberately generate exactly one CPU smoke-test image (512x512 by default, capped by the configured maximum) and save it to a new file, pass both a prompt and a path that does not already exist:
+
+```powershell
+python manage.py diagnose_local_image_runtime --smoke-test --prompt "A quiet forest at dawn" --output "D:\VisionForgeAI\outputs\phase-3.5.5.5-smoke.png"
+```
+
+The smoke-test path refuses to overwrite an existing output and runs only when the configured backend is `cpu`. Runtime and model locations remain configurable with `STABLE_DIFFUSION_CPP_BINARY` and `STABLE_DIFFUSION_CPP_MODEL`; backend and resource bounds use `STABLE_DIFFUSION_CPP_BACKEND`, `STABLE_DIFFUSION_CPP_MAX_DIMENSION`, `STABLE_DIFFUSION_CPP_MAX_STEPS`, and `STABLE_DIFFUSION_CPP_TIMEOUT_SECONDS`. Keep the backend set to `cpu` for the validated setup. GPU inference has not been validated.
+
+The single observed CPU generation took approximately 27 seconds and sampled maximum private memory was approximately 941 MiB (peak working set approximately 714 MiB). These are observations from one run, not performance or memory guarantees. No Phase 3.5.5.5 smoke test or database-backed worker-to-asset workflow is claimed as verified unless separately executed; PostgreSQL provisioning/access and tests remain outside this phase's validation boundary.
+
+## Phase 3.5.5.6 — Worker-to-output integration status
+
+Image-generation jobs now validate local provider/deployment readiness, invoke the Stable Diffusion.cpp adapter, validate PNG structure and dimensions before persistence, and persist through the existing asset publication lifecycle. The worker creates the corresponding `GeneratedClip` and completion history entry and only transitions the job to success after publication. Recovery reuses correlated assets, avoids duplicate clips, and preserves uncertain files; cancellation is checked before recovery and again under the job lock before committing success. Preview jobs remain separate, unsupported job types fail explicitly, and there is no cloud fallback.
+
+Focused adapter, local-runtime, generation-workflow, and asset-publication tests passed (31 total) in isolated processes, including mocked recovery and cancellation cases. Python compilation and `git diff --check` passed. These checks do not exercise a live database or prove the complete worker-to-asset workflow against PostgreSQL; no PostgreSQL connection, migration application, or real image generation was performed in this phase. The `GenerationHistory.Action.COMPLETED` choice was added for the worker's completion event; its migration impact is recorded below.
+
+## Phase 3.5.5.7 — Integration readiness
+
+`GenerationHistory.Action.COMPLETED` is stored in the `GenerationHistory.action` `CharField(choices=...)`. Its addition changes Django migration state, so migration `0004_alter_generationhistory_action` updates the recorded choices; it does not change the column type or data. Historical migrations remain unchanged, and the new migration has not been applied.
+
+The worker's claim transaction ends before provider checks and inference; `execute_generation_job()` rejects entry inside a caller-owned atomic block. Asset verification/publication runs after inference, and the job row is locked before the clip/history/success commit. Accepted cancellation prevents success and leaves a published asset for later reconciliation/cleanup. Correlation keys, unique constraints, and deterministic storage keys support retry recovery without duplicate asset rows, storage writes for an already-staged blob, or clips. A completed orphaned staging blob from a hard crash before its asset row commits is reused on retry; an incomplete/corrupt blob is retained and verification fails rather than overwriting or deleting uncertain data. These boundaries were reviewed in code and exercised with mocks, not against PostgreSQL.
+
+The four focused, database-independent unittest modules intentionally run in separate Python processes: the adapter/runtime modules configure minimal Django settings, while the generation/asset modules initialize the project app registry. Importing the minimal-settings modules first leaves the app registry uninstalled and makes subsequent model imports fail. Keep each module isolated rather than forcing production settings or a database test runner into these unit tests. PostgreSQL tests remain a separate workflow through `config.settings_test`, `--keepdb`, and `common.testing.SafeTestRunner`.
+
+The isolated PostgreSQL provisioning package is documented in [DBA_TEST_DB_PROVISIONING.md](./DBA_TEST_DB_PROVISIONING.md). It requires exactly `test_visionforge_ai` and `visionforge_test`, denies `PUBLIC` database access and schema creation within the test database, and requires a read-only check that the test role has no application-database access or role-membership path. It does not instruct the DBA to alter `visionforge_ai`. `config/testing.py` is not present; the active fail-closed runner is `common/testing.py`.
+
+The generation migration state was checked with Django's `MigrationAutodetector` and `MigrationLoader(None)`, which reported no pending generation migration changes without opening a database connection.
+
+## Phase 3.5.6 — Story-to-scene planning foundation
+
+Added an authenticated, project-owner endpoint at `POST /api/v1/projects/{project_id}/scene-plan/`. It accepts `story_text` with optional `scene_count` and `target_duration_seconds`, and returns an ordered JSON plan without writing a storyboard, scenes, or any database rows.
+
+`projects.story_planning` defines typed request, character-reference, scene, and plan schemas. The deterministic planner preserves each source excerpt exactly and in order, groups by paragraph or sentence/clause boundaries, extracts quoted dialogue, and derives narration, location, atmosphere cues, and image prompts without adding story events. Character recognition is heuristic; stable source evidence and explicit uncertainty metadata avoid asserting uncertain pronoun references as present characters. User counts and durations have no fixed configured upper bound; requests that cannot be represented by the story's words and natural boundaries are rejected. Default duration is estimated at 150 words per minute.
+
+The service accepts an injectable `LocalScenePlanner` protocol. An unavailable local planner uses the deterministic planner; other planner failures are surfaced and never trigger a cloud fallback. File-source adapters are not implemented; future PDF, EPUB, CBZ/CBR, or other importers should normalize extracted content to `story_text`.
+
+Sixteen database-independent service tests and five API tests with project/database access mocked passed in isolated processes. No migrations, PostgreSQL access, narration, animation, or image generation were performed. The plan is currently an API response only; persisting it as a storyboard with the additional structured fields is the next implementation step.
+
+## Phase 3.5.7 — Story understanding and character consistency
+
+Extended the deterministic planner with stable, name-derived character IDs; explicit alias, description, relationship, and source-evidence fields; and dialogue-attribution records that distinguish explicit, uncertain, and unattributed speakers. Location-like phrases and common sentence-opening terms are filtered from the character registry. Pronouns without reliable named attribution are reported as uncertain and are not promoted to confirmed scene presence.
+
+Default scene grouping now keeps adjacent actions and dialogue together unless paragraph, narrative-transition, time, or location cues indicate a scene change. Location, time, atmosphere, and previously identified characters can be carried as explicitly marked continuity context. Visual prompts use source-backed character details and flag unresolved references rather than inventing scene facts. Requested durations remain uncapped by an application-level maximum and are apportioned using word count, action, dialogue, character, and atmosphere cues.
+
+The `LocalScenePlanner` protocol remains the future local-language-model seam. Its structured output is checked against source excerpts, stable IDs, scene ordering, references, and duration totals; unavailable or invalid output falls back deterministically with a reported fallback reason. Other execution failures remain explicit, and no cloud provider is used.
+
+The deterministic planner and local-planner seam remain in place. The database-independent planner, ingestion, persistence-helper, API, asset-document, and visual-bible suites currently pass 45 focused tests. Forty-one changed Python files compiled, Pylance reported no errors in the new/changed project paths (only informational unused-argument/import notices), and `git diff --check` passed. No PostgreSQL connection or migration application occurred.
+
+## Phase 3.5.8 — Persistent storyboard foundation
+
+Extended the existing `Storyboard` and `Scene` models rather than creating duplicate core records. Added persistent character references, scene-character links, dialogue segments, scene continuity, and immutable storyboard-version snapshots. Story planning can now create an ordered persisted storyboard, including source excerpts, prompts, duration, stable planner character IDs, dialogue attribution, continuity cues, approval/generation states, and a safe source reference.
+
+Storyboard creation accepts an `Idempotency-Key`; matching retries return the existing storyboard and mismatched reuse is rejected. Storyboard and scene PATCH operations require an expected storyboard version on the nested project routes. Scene creation/deletion and reordering update version snapshots; ordering validates the complete scene set and avoids unique-position collisions. The new project-owned routes include storyboard retrieval/update, scene update, and scene ordering. Existing storyboard and scene routes remain available.
+
+Project migrations `0003` and `0004` were generated offline, including an initial snapshot backfill for existing storyboards; they have **not** been applied.
+
+## Phase 3.5.9 — Complete story-file ingestion
+
+The existing owner-scoped import endpoint now supports bounded TXT, EPUB, and PDF extraction using the pinned local `pypdf` parser. PDF page/paragraph offsets are retained; malformed and encrypted PDFs are rejected, and pages without extractable text return an explicit OCR-required response without creating a storyboard. CBZ archives are validated without extraction to disk, page paths and images are checked, and supported page images are published through the existing asset lifecycle in natural page order. The original source is also preserved as a verified/published document asset. When comic or scanned-PDF content needs OCR, the response includes source/page asset IDs and provenance and does not create an incomplete storyboard. CBR remains explicitly unsupported because no safe RAR parser is available.
+
+## Phase 3.5.10 — Character and visual bible foundation
+
+Source provenance flows from document extraction into storyboard source references and per-scene continuity records. This phase reuses the existing `CharacterReference` and `SceneContinuity` records; detected locations are stored in the storyboard's versioned `metadata.visual_bible`, while curated object and visual-style references can be submitted through the expected-version storyboard patch. Character references now have an owner-scoped, expected-version patch endpoint for curation, approval, relationships, and linking a published image asset from the same project. Visual-bible locations, objects, and style carry explicit draft/approved/rejected states and remain part of storyboard version snapshots. Character/location extraction is deterministic and evidence-based; object and style references are curated rather than guessed.
+
+## Phase 3.5.11 — Narration and dialogue foundation
+
+Persisted storyboard scenes include suggested narration and attributed dialogue segments, including explicit/uncertain speaker attribution. Narration is editable through the versioned scene patch API; dialogue segments can be replaced through the same expected-version workflow, with speaker IDs validated against characters in the same storyboard. Edits create storyboard-version snapshots. No text-to-speech or audio-generation runtime is implemented.
+
+## Phase 3.5.12 — Local scene image generation pipeline
+
+Image-generation jobs compose the immutable prompt snapshot from scene/source context, approved character profiles, approved scene-relevant Visual Bible references, project art style, and validated scene camera/composition/lighting settings. Unapproved or uncertain character/reference details are excluded. The job response exposes the effective prompt; retries use the stored prompt rather than silently incorporating later Visual Bible edits.
+
+Owner-protected endpoints are available for single-scene generation, ordered batch generation, generated-image history, and image approval/rejection:
+
+- `POST /api/v1/projects/{project_id}/storyboards/{storyboard_id}/scenes/{scene_id}/image-jobs/`
+- `POST /api/v1/projects/{project_id}/storyboards/{storyboard_id}/image-jobs/batch/`
+- `GET /api/v1/projects/{project_id}/storyboards/{storyboard_id}/scenes/{scene_id}/images/`
+- `PATCH /api/v1/projects/{project_id}/storyboards/{storyboard_id}/scenes/{scene_id}/images/{clip_id}/review/`
+- `GET /api/v1/inference/local-image/availability/`
+
+Only approved scenes can receive jobs. Per-scene idempotency keys, active-job conflict checks, the existing job cancellation/retry/recovery flow, and durable asset publication are reused. Newly published takes remain pending review; approving a take selects it while retaining earlier takes in history. Render-job creation now requires every scene to have an approved, selected, published image. Batch requests process scenes in story order and reuse the checked local deployment while preserving idempotent replays. No cloud fallback or automatic model download is used; GPU acceleration is not claimed.
+
+Migration `assets.0004_generatedclip_review_state` adds review metadata and backfills previously selected clips as approved. It has **not** been applied. Local runtime/model availability and the full worker-to-database-to-asset publication flow still require controlled verification against the isolated test database. OCR and safe CBR/RAR extraction remain unsupported; TTS/audio generation and final video assembly are not implemented. Phase 3.5.13 has not started.
+
+Database-independent verification passed: 66 focused tests across scene-image API orchestration, generation workflow, adapter/runtime, asset publication, Visual Bible, and storyboard persistence. The tests use mocked inference and database guards; they did not connect to PostgreSQL or generate images. Changed Python files compiled, and `git diff --check` passed. No migration drift check or PostgreSQL-backed verification is claimed.

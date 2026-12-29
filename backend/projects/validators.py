@@ -31,6 +31,8 @@ def validate_project_settings(value, version):
                 "height": lambda item: _is_int_in_range(item, 256, 2160),
                 "frame_rate": lambda item: type(item) is int
                 and item in {24, 25, 30, 50, 60},
+                "visual_style": lambda item: isinstance(item, str)
+                and len(item) <= 160,
             }
         },
     )
@@ -50,6 +52,15 @@ def validate_scene_settings(value, version):
                 ),
                 "visual_style": lambda item: isinstance(item, str)
                 and len(item) <= 120,
+                "camera_framing": lambda item: isinstance(item, str)
+                and item in {"wide", "medium", "close_up", "detail"},
+                "camera_angle": lambda item: isinstance(item, str)
+                and item
+                in {"eye_level", "high_angle", "low_angle", "overhead"},
+                "composition": lambda item: isinstance(item, str)
+                and len(item) <= 200,
+                "lighting": lambda item: isinstance(item, str)
+                and len(item) <= 160,
             }
         },
     )
@@ -66,6 +77,11 @@ def validate_prompt_parameters(value, version):
                 "guidance_scale": lambda item: _is_number_in_range(item, 0, 30),
                 "duration_seconds": lambda item: _is_number_in_range(item, 0.1, 30),
                 "num_outputs": lambda item: _is_int_in_range(item, 1, 8),
+                "width": lambda item: _is_int_in_range(item, 256, 1024)
+                and item % 64 == 0,
+                "height": lambda item: _is_int_in_range(item, 256, 1024)
+                and item % 64 == 0,
+                "steps": lambda item: _is_int_in_range(item, 1, 50),
                 "provider_options": lambda item: isinstance(item, dict),
             }
         },

@@ -33,6 +33,7 @@ class MediaAssetUploadSerializer(serializers.Serializer):
             MediaAsset.Kind.VIDEO: {".mp4", ".mov", ".webm", ".mkv"},
             MediaAsset.Kind.AUDIO: {".mp3", ".wav", ".ogg", ".flac", ".m4a"},
             MediaAsset.Kind.SUBTITLE: {".srt", ".vtt"},
+            MediaAsset.Kind.DOCUMENT: {".txt", ".epub", ".pdf", ".cbz"},
         }
         if PurePosixPath(filename).suffix.lower() not in allowed_extensions[kind]:
             raise serializers.ValidationError(

@@ -4,17 +4,35 @@ import logging
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, connections, transaction
+from django.db.models import Max
 from django.utils import timezone
 
 from assets.models import GeneratedClip, MediaAsset
 from assets.services import persist_generated_asset, request_asset_deletion
 from inference.adapters import LOCAL_MAX_CONCURRENT_JOBS, get_local_adapter
+from inference.local_image_runtime import (
+    InvalidImageOutputError,
+    LocalImageRuntimeError,
+    LocalImageRuntimeTimeoutError,
+    local_image_generation_limits,
+    validate_image_generation_options,
+    validate_generated_png,
+    validate_local_image_prompt,
+)
 from inference.models import AIProvider, ProviderModel
 from inference.services import (
     check_deployment_availability,
+    get_deployment_availability,
     select_default_local_deployment,
 )
-from projects.models import PromptRevision, Scene, Storyboard, VideoProject
+from projects.models import (
+    PromptRevision,
+    Scene,
+    SceneContinuity,
+    Storyboard,
+    VideoProject,
+)
+from projects.visual_bible import compose_scene_image_prompt
 from .models import (
     GenerationHistory,
     GenerationJob,
@@ -24,6 +42,81 @@ from .models import (
     _authorize_consent_revocation,
     _authorize_lifecycle_write,
 )
+
+
+class SceneImageGenerationConflict(Exception):
+    """Raised when an image job is already active for the target scene."""
+
+
+def _resolve_image_generation_prompt(prompt, scene, storyboard):
+    resolved_prompt = prompt.positive_text
+    if scene is not None:
+        visual_bible = storyboard.metadata.get(
+            "visual_bible",
+            {
+                "schema_version": 1,
+                "locations": [],
+                "objects": [],
+                "style": None,
+            },
+        )
+        try:
+            continuity = scene.continuity
+        except SceneContinuity.DoesNotExist:
+            continuity = None
+        try:
+            resolved_prompt = compose_scene_image_prompt(
+                prompt.positive_text,
+                scene_prompt=scene.image_prompt,
+                scene_number=scene.position + 1,
+                character_references=scene.character_links.all(),
+                visual_bible=visual_bible,
+                scene_description=scene.scene_description,
+                source_context=scene.original_excerpt,
+                project_settings=storyboard.project.settings,
+                scene_settings=scene.settings,
+                atmosphere_cues=(
+                    continuity.atmosphere_cues if continuity is not None else ()
+                ),
+            )
+        except ValueError as exc:
+            raise ValidationError({"visual_bible": str(exc)}) from exc
+    return validate_local_image_prompt(
+        resolved_prompt,
+        "Prompt",
+        required=True,
+    )
+
+
+def _next_generated_take_number(details):
+    if details.scene_id is None:
+        return details.clips.count() + 1
+    latest = GeneratedClip.objects.filter(
+        scene_id=details.scene_id,
+        generation_job__mode=GenerationJob.Mode.IMAGE_GENERATION,
+    ).aggregate(max_take=Max("take_number"))["max_take"]
+    return (latest or 0) + 1
+
+
+def _ensure_scene_image_generation_allowed(scene):
+    if scene.approval_status != Scene.ApprovalStatus.APPROVED:
+        raise ValidationError(
+            {"scene": "Only approved scenes can receive generated images."}
+        )
+    if GenerationJob.objects.filter(
+        scene=scene,
+        mode=GenerationJob.Mode.IMAGE_GENERATION,
+        pipeline_job__status__in=[
+            PipelineJob.Status.QUEUED,
+            PipelineJob.Status.VALIDATING,
+            PipelineJob.Status.RUNNING,
+            PipelineJob.Status.RETRY_WAIT,
+            PipelineJob.Status.CANCEL_REQUESTED,
+        ],
+    ).exists():
+        raise SceneImageGenerationConflict(
+            "An image-generation job is already active for this scene."
+        )
 
 
 @transaction.atomic
@@ -54,8 +147,30 @@ def create_generation_job(
         "provider",
         "model_version__model",
     ).get(pk=provider_model_id)
-    scene = Scene.objects.get(pk=scene_id) if scene_id else None
+    scene_query = Scene.objects.select_related("storyboard")
+    if mode == GenerationJob.Mode.IMAGE_GENERATION:
+        scene_query = scene_query.select_for_update()
+    scene = scene_query.get(pk=scene_id) if scene_id else None
+    if prompt.project_id != project.pk:
+        raise ValidationError(
+            {"prompt_revision": "The prompt must belong to this project."}
+        )
+    if scene is not None and scene.storyboard.project_id != project.pk:
+        raise ValidationError({"scene": "The scene must belong to this project."})
+    if (
+        scene is not None
+        and prompt.scene_id is not None
+        and prompt.scene_id != scene.pk
+    ):
+        raise ValidationError({"scene": "The prompt revision belongs to another scene."})
+    if (
+        mode == GenerationJob.Mode.IMAGE_GENERATION
+        and scene is not None
+    ):
+        _ensure_scene_image_generation_allowed(scene)
     provider = deployment.provider
+    if provider.execution_mode != AIProvider.ExecutionMode.LOCAL:
+        raise ValidationError("Remote inference is disabled; only local providers are permitted.")
     if not provider.permits_execution(
         paid_usage_authorized=paid_usage_authorized
     ):
@@ -71,6 +186,47 @@ def create_generation_job(
         )
         else None
     )
+    if mode == GenerationJob.Mode.IMAGE_GENERATION:
+        prompt_parameters = prompt.parameters or {}
+        request_settings = {} if settings_snapshot is None else settings_snapshot
+        if not isinstance(prompt_parameters, dict) or not isinstance(request_settings, dict):
+            raise ValidationError("Image-generation parameters must be JSON objects.")
+        validate_local_image_prompt(
+            prompt.positive_text,
+            "Prompt",
+            required=True,
+        )
+        validate_local_image_prompt(
+            prompt.negative_text,
+            "Negative prompt",
+            required=False,
+        )
+        limits = local_image_generation_limits()
+        validate_image_generation_options(
+            {**prompt_parameters, **request_settings},
+            max_dimension=limits[0],
+            max_steps=limits[1],
+        )
+        storyboard = None
+        if scene is not None:
+            storyboard = Storyboard.objects.select_for_update().select_related(
+                "project"
+            ).get(
+                pk=scene.storyboard_id,
+                project=project,
+            )
+            scene = (
+                Scene.objects.select_related("storyboard")
+                .prefetch_related("character_links__character")
+                .get(pk=scene.pk, storyboard=storyboard)
+            )
+        resolved_prompt = _resolve_image_generation_prompt(
+            prompt,
+            scene,
+            storyboard,
+        )
+    else:
+        resolved_prompt = ""
     job = PipelineJob.objects.create(
         project=project,
         requested_by=requester,
@@ -86,6 +242,7 @@ def create_generation_job(
         settings_snapshot=(
             {} if settings_snapshot is None else settings_snapshot
         ),
+        resolved_prompt=resolved_prompt,
         paid_usage_authorized_at=paid_authorized_at,
     )
     GenerationHistory.objects.create(
@@ -118,6 +275,9 @@ def create_render_job(
     if project.deleted_at is not None:
         raise ValidationError("Rendering is disabled for deleted projects.")
     storyboard = Storyboard.objects.get(pk=storyboard_id)
+    if storyboard.project_id != project.pk:
+        raise ValidationError({"storyboard": "The storyboard must belong to this project."})
+    _validate_storyboard_image_approvals(storyboard)
 
     job = PipelineJob.objects.create(
         project=project,
@@ -133,6 +293,174 @@ def create_render_job(
         ),
     )
     return job, details
+
+
+def _validate_storyboard_image_approvals(storyboard):
+    scenes = list(
+        Scene.objects.filter(storyboard=storyboard).order_by("position", "id")
+    )
+    if not scenes:
+        raise ValidationError(
+            {"storyboard": "A storyboard needs scenes before it can be rendered."}
+        )
+    for scene in scenes:
+        if (
+            scene.approval_status != Scene.ApprovalStatus.APPROVED
+            or scene.image_asset_id is None
+            or not GeneratedClip.objects.filter(
+                scene=scene,
+                asset_id=scene.image_asset_id,
+                is_selected=True,
+                review_status=GeneratedClip.ReviewStatus.APPROVED,
+                asset__status=MediaAsset.Status.PUBLISHED,
+            ).exists()
+        ):
+            raise ValidationError(
+                {
+                    "storyboard": (
+                        "Every scene must have an approved, published image before rendering."
+                    )
+                }
+            )
+
+
+@transaction.atomic
+def review_scene_generated_image(
+    project_id,
+    storyboard_id,
+    scene_id,
+    clip_id,
+    actor,
+    *,
+    decision,
+    expected_version,
+):
+    if decision not in {"approve", "reject"}:
+        raise ValidationError({"decision": "Choose approve or reject."})
+    scene = (
+        Scene.objects.select_for_update()
+        .select_related("storyboard__project")
+        .filter(
+            pk=scene_id,
+            storyboard_id=storyboard_id,
+            storyboard__project_id=project_id,
+        )
+        .first()
+    )
+    if scene is None or scene.storyboard.project.owner_id != actor.pk:
+        raise PermissionDenied("You do not own this scene.")
+    if scene.storyboard.project.deleted_at is not None:
+        raise ValidationError("Images cannot be reviewed for deleted projects.")
+    if scene.approval_status != Scene.ApprovalStatus.APPROVED:
+        raise ValidationError(
+            {"scene": "Only images for approved scenes can be reviewed."}
+        )
+
+    storyboard = Storyboard.objects.select_for_update().get(
+        pk=scene.storyboard_id
+    )
+    from projects.services import _bump_storyboard_version, _check_expected_version
+
+    _check_expected_version(storyboard, expected_version)
+    clip = (
+        GeneratedClip.objects.select_for_update()
+        .select_related("asset", "generation_job__pipeline_job")
+        .filter(
+            pk=clip_id,
+            scene=scene,
+            generation_job__mode=GenerationJob.Mode.IMAGE_GENERATION,
+        )
+        .first()
+    )
+    if clip is None:
+        raise ValidationError(
+            {"image": "The generated image does not belong to this scene."}
+        )
+    if (
+        clip.asset.status != MediaAsset.Status.PUBLISHED
+        or clip.asset.kind != MediaAsset.Kind.IMAGE
+    ):
+        raise ValidationError(
+            {"image": "Only published image assets can be reviewed."}
+        )
+
+    if decision == "approve":
+        if (
+            clip.review_status == GeneratedClip.ReviewStatus.APPROVED
+            and clip.is_selected
+            and scene.image_asset_id == clip.asset_id
+        ):
+            return clip
+        current_selection = GeneratedClip.objects.select_for_update().filter(
+            scene=scene,
+            is_selected=True,
+        ).exclude(pk=clip.pk)
+        for selected in current_selection:
+            selected.is_selected = False
+            selected.save(update_fields=["is_selected", "updated_at"])
+        clip.review_status = GeneratedClip.ReviewStatus.APPROVED
+        clip.is_selected = True
+        clip.reviewed_at = timezone.now()
+        clip.reviewed_by = actor
+        clip.save(
+            update_fields=[
+                "review_status",
+                "is_selected",
+                "reviewed_at",
+                "reviewed_by",
+                "updated_at",
+            ]
+        )
+        scene.image_asset = clip.asset
+        scene.save(update_fields=["image_asset", "updated_at"])
+        GenerationHistory.objects.create(
+            project_id=project_id,
+            job=clip.generation_job.pipeline_job,
+            actor=actor,
+            action=GenerationHistory.Action.OUTPUT_SELECTED,
+            snapshot={
+                "generated_clip_id": str(clip.pk),
+                "asset_id": str(clip.asset_id),
+                "scene_id": str(scene.pk),
+            },
+        )
+    else:
+        if (
+            clip.review_status == GeneratedClip.ReviewStatus.REJECTED
+            and not clip.is_selected
+            and scene.image_asset_id != clip.asset_id
+        ):
+            return clip
+        clip.review_status = GeneratedClip.ReviewStatus.REJECTED
+        clip.is_selected = False
+        clip.reviewed_at = timezone.now()
+        clip.reviewed_by = actor
+        clip.save(
+            update_fields=[
+                "review_status",
+                "is_selected",
+                "reviewed_at",
+                "reviewed_by",
+                "updated_at",
+            ]
+        )
+        if scene.image_asset_id == clip.asset_id:
+            scene.image_asset = None
+            scene.save(update_fields=["image_asset", "updated_at"])
+        JobEvent.objects.create(
+            job=clip.generation_job.pipeline_job,
+            event_type="output_rejected",
+            message="Generated scene image was rejected.",
+            details={
+                "generated_clip_id": str(clip.pk),
+                "asset_id": str(clip.asset_id),
+                "scene_id": str(scene.pk),
+                "actor_id": str(actor.pk),
+            },
+        )
+
+    _bump_storyboard_version(storyboard, actor)
+    return clip
 
 
 def _evaluate_dispatch_policy(job):
@@ -231,7 +559,10 @@ def transition_job_status(job_id, new_status, *, message="", error_code=""):
                 job.progress = 100
             if new_status == PipelineJob.Status.FAILED and message:
                 job.error_message = message[:500]
-            if new_status == PipelineJob.Status.FAILED and error_code:
+            if new_status in {
+                PipelineJob.Status.FAILED,
+                PipelineJob.Status.CANCELLED,
+            } and error_code:
                 if not error_code.replace("_", "").replace("-", "").isalnum():
                     raise ValidationError({"error_code": "Invalid error code."})
                 job.error_code = error_code[:80]
@@ -330,7 +661,13 @@ def cancel_job(job_id, actor):
             target = PipelineJob.Status.CANCEL_REQUESTED
         else:
             raise ValidationError("This job cannot be cancelled in its current state.")
-    return transition_job_status(job_id, target)
+    return transition_job_status(
+        job_id,
+        target,
+        error_code=(
+            "cancelled" if target == PipelineJob.Status.CANCELLED else ""
+        ),
+    )
 
 
 def retry_job(job_id, actor, *, paid_usage_authorized=False, idempotency_key=None):
@@ -384,6 +721,14 @@ def retry_job(job_id, actor, *, paid_usage_authorized=False, idempotency_key=Non
                 raise ValidationError("This failed job has already been retried.")
             return existing
 
+        if (
+            source.job_type == PipelineJob.Type.GENERATION
+            and original.mode == GenerationJob.Mode.IMAGE_GENERATION
+            and original.scene_id
+        ):
+            scene = Scene.objects.select_for_update().get(pk=original.scene_id)
+            _ensure_scene_image_generation_allowed(scene)
+
         effective_key = idempotency_key or f"retry:{source.pk}"
         try:
             retry = PipelineJob.objects.create(
@@ -410,6 +755,7 @@ def retry_job(job_id, actor, *, paid_usage_authorized=False, idempotency_key=Non
                 provider_model=original.provider_model,
                 settings_snapshot=original.settings_snapshot,
                 settings_schema_version=original.settings_schema_version,
+                resolved_prompt=original.resolved_prompt,
                 deployment_snapshot=original.deployment_snapshot,
                 deployment_schema_version=original.deployment_schema_version,
                 paid_usage_authorized_at=(
@@ -467,6 +813,7 @@ def submit_generation_job(
     settings_snapshot=None,
     paid_usage_authorized=False,
     idempotency_key=None,
+    _availability_checked=False,
 ):
     if idempotency_key is not None:
         idempotency_key = idempotency_key.strip()
@@ -484,7 +831,16 @@ def submit_generation_job(
                 raise PermissionDenied("You do not own this project.")
             if existing.job_type != PipelineJob.Type.GENERATION:
                 raise ValidationError({"Idempotency-Key": "Key already used for another job type."})
-            details = GenerationJob.objects.get(pipeline_job=existing)
+            details = GenerationJob.objects.select_related(
+                "provider_model__provider"
+            ).get(pipeline_job=existing)
+            if (
+                details.provider_model.provider.execution_mode
+                != AIProvider.ExecutionMode.LOCAL
+            ):
+                raise ValidationError(
+                    {"Idempotency-Key": "Only local generation jobs are supported."}
+                )
             if not _matching_idempotent_generation(
                 details,
                 prompt_revision_id=prompt_revision_id,
@@ -503,8 +859,12 @@ def submit_generation_job(
         deployment = ProviderModel.objects.select_related(
             "provider", "model_version__model"
         ).get(pk=provider_model_id)
-        if deployment.provider.execution_mode == AIProvider.ExecutionMode.LOCAL:
-            available, reason = check_deployment_availability(deployment)
+        if deployment.provider.execution_mode != AIProvider.ExecutionMode.LOCAL:
+            raise ValidationError(
+                {"provider_model_id": "Only local inference providers are enabled."}
+            )
+        if not _availability_checked:
+            available, reason = check_deployment_availability(deployment, mode=mode)
             if not available:
                 raise ValidationError({"provider_model_id": reason})
 
@@ -579,13 +939,16 @@ def claim_next_generation_job():
         "provider_model__provider",
         "provider_model__model_version",
     ).get(pipeline_job=job)
-    available, reason = check_deployment_availability(details.provider_model)
+    available, diagnostic_code, reason = get_deployment_availability(
+        details.provider_model,
+        mode=details.mode,
+    )
     if not available:
         transition_job_status(
             job.pk,
             PipelineJob.Status.FAILED,
             message=reason,
-            error_code="provider_unavailable",
+            error_code=diagnostic_code,
         )
         return None
 
@@ -639,9 +1002,54 @@ def _find_recoverable_correlated_asset(job, details):
     return None, keys[0]
 
 
+def _validate_generation_output(details, result):
+    if details.mode != GenerationJob.Mode.IMAGE_GENERATION:
+        return
+    if (
+        result is None
+        or getattr(result, "kind", None) != "image"
+        or getattr(result, "content_type", None) != "image/png"
+    ):
+        raise InvalidImageOutputError()
+    max_dimension = local_image_generation_limits()[0]
+    validate_generated_png(
+        result.file_bytes,
+        expected_width=result.width,
+        expected_height=result.height,
+        max_dimension=max_dimension,
+    )
+
+
 def execute_generation_job(job_id):
     """Execute a RUNNING generation job and persist output before marking SUCCEEDED."""
     job = PipelineJob.objects.select_related("project", "requested_by").get(pk=job_id)
+    if job.job_type != PipelineJob.Type.GENERATION:
+        if job.status == PipelineJob.Status.QUEUED:
+            job = transition_job_status(
+                job.pk,
+                PipelineJob.Status.VALIDATING,
+                message="Rejecting unsupported job type.",
+            )
+        if job.status == PipelineJob.Status.CANCEL_REQUESTED:
+            return transition_job_status(
+                job.pk,
+                PipelineJob.Status.CANCELLED,
+                message="Unsupported job cancelled before execution.",
+                error_code="cancelled",
+            )
+        if job.status in {
+            PipelineJob.Status.VALIDATING,
+            PipelineJob.Status.RUNNING,
+        }:
+            return transition_job_status(
+                job.pk,
+                PipelineJob.Status.FAILED,
+                message="The local generation worker does not support this job type.",
+                error_code="unsupported_job_type",
+            )
+        raise ValidationError(
+            "The local generation worker cannot execute this job type."
+        )
     if job.status == PipelineJob.Status.SUCCEEDED:
         return job
     if job.status == PipelineJob.Status.QUEUED:
@@ -657,76 +1065,17 @@ def execute_generation_job(job_id):
         "scene",
     ).get(pipeline_job=job)
     deployment = details.provider_model
-    available, reason = check_deployment_availability(deployment)
+    available, diagnostic_code, reason = get_deployment_availability(
+        deployment,
+        mode=details.mode,
+    )
     if not available:
         return transition_job_status(
             job.pk,
             PipelineJob.Status.FAILED,
             message=reason,
-            error_code="provider_unavailable",
+            error_code=diagnostic_code,
         )
-
-    existing_asset, correlation_key = _find_recoverable_correlated_asset(job, details)
-    if existing_asset is not None:
-        if _is_cancelled():
-            return transition_job_status(
-                job.pk,
-                PipelineJob.Status.CANCELLED,
-                message="Generation cancelled before recovering existing output; asset retained.",
-            )
-        if connections["default"].in_atomic_block:
-            raise ValidationError("execute_generation_job() must run outside an atomic block for durable persistence.")
-        try:
-            asset = persist_generated_asset(
-                job.project_id,
-                job.requested_by or job.project.owner,
-                SimpleUploadedFile("recovered.bin", b"x"),
-                existing_asset.kind,
-                correlation_key=correlation_key,
-            )
-            with transaction.atomic():
-                locked_job = PipelineJob.objects.select_for_update().get(pk=job.pk)
-                if locked_job.status != PipelineJob.Status.RUNNING:
-                    return transition_job_status(
-                        job.pk,
-                        PipelineJob.Status.CANCELLED,
-                        message="Generation cancelled before output commit; asset retained for explicit cleanup.",
-                    )
-                if not GeneratedClip.objects.filter(generation_job=details, asset=asset).exists():
-                    meta = asset.metadata or {}
-                    streams = meta.get("streams") or []
-                    first_stream = streams[0] if streams else {}
-                    GeneratedClip.objects.create(
-                        generation_job=details,
-                        scene=details.scene,
-                        asset=asset,
-                        take_number=details.clips.count() + 1,
-                        duration_ms=meta.get("duration_ms"),
-                        width=first_stream.get("width"),
-                        height=first_stream.get("height"),
-                    )
-                    GenerationHistory.objects.create(
-                        project=job.project,
-                        job=locked_job,
-                        actor=job.requested_by,
-                        action=GenerationHistory.Action.COMPLETED,
-                        snapshot={"asset_id": str(asset.pk), "recovered": True},
-                    )
-        except Exception as exc:
-            logger.exception("Correlated asset recovery failed for job_id=%s", job.pk)
-            return transition_job_status(
-                job.pk,
-                PipelineJob.Status.FAILED,
-                message=str(exc)[:500] or "Failed to verify or publish recovered output.",
-                error_code="output_persistence_failed",
-            )
-        return transition_job_status(
-            job.pk,
-            PipelineJob.Status.SUCCEEDED,
-            message="Generation completed by recovering existing correlated output.",
-        )
-
-    adapter = get_local_adapter(deployment.provider.adapter_key)
 
     def _progress(pct, msg=""):
         current_status = PipelineJob.objects.values_list("status", flat=True).get(pk=job.pk)
@@ -740,6 +1089,73 @@ def execute_generation_job(job_id):
             PipelineJob.Status.CANCELLED,
         }
 
+    existing_asset, correlation_key = _find_recoverable_correlated_asset(job, details)
+    if existing_asset is not None:
+        if _is_cancelled():
+            return transition_job_status(
+                job.pk,
+                PipelineJob.Status.CANCELLED,
+                message="Generation cancelled before recovering existing output; asset retained.",
+                error_code="cancelled",
+            )
+        if connections["default"].in_atomic_block:
+            raise ValidationError("execute_generation_job() must run outside an atomic block for durable persistence.")
+        try:
+            asset = persist_generated_asset(
+                job.project_id,
+                job.requested_by or job.project.owner,
+                SimpleUploadedFile("recovered.bin", b"x"),
+                existing_asset.kind,
+                correlation_key=correlation_key,
+            )
+            final_job = None
+            with transaction.atomic():
+                locked_job = PipelineJob.objects.select_for_update().get(pk=job.pk)
+                if locked_job.status != PipelineJob.Status.RUNNING:
+                    final_job = transition_job_status(
+                        job.pk,
+                        PipelineJob.Status.CANCELLED,
+                        message="Generation cancelled before output commit; asset retained for explicit cleanup.",
+                        error_code="cancelled",
+                    )
+                else:
+                    if not GeneratedClip.objects.filter(generation_job=details, asset=asset).exists():
+                        meta = asset.metadata or {}
+                        streams = meta.get("streams") or []
+                        first_stream = streams[0] if streams else {}
+                        GeneratedClip.objects.create(
+                            generation_job=details,
+                            scene=details.scene,
+                            asset=asset,
+                            take_number=_next_generated_take_number(details),
+                            duration_ms=meta.get("duration_ms"),
+                            width=first_stream.get("width"),
+                            height=first_stream.get("height"),
+                        )
+                        GenerationHistory.objects.create(
+                            project=job.project,
+                            job=locked_job,
+                            actor=job.requested_by,
+                            action=GenerationHistory.Action.COMPLETED,
+                            snapshot={"asset_id": str(asset.pk), "recovered": True},
+                        )
+                    final_job = transition_job_status(
+                        job.pk,
+                        PipelineJob.Status.SUCCEEDED,
+                        message="Generation completed by recovering existing correlated output.",
+                    )
+        except Exception:
+            logger.exception("Correlated asset recovery failed for job_id=%s", job.pk)
+            return transition_job_status(
+                job.pk,
+                PipelineJob.Status.FAILED,
+                message="Recovered output could not be published.",
+                error_code="output_persistence_failed",
+            )
+        return final_job
+
+    adapter = get_local_adapter(deployment.provider.adapter_key)
+
     try:
         result = adapter.execute(
             job=job,
@@ -747,25 +1163,42 @@ def execute_generation_job(job_id):
             progress_callback=_progress,
             cancel_check=_is_cancelled,
         )
+        _validate_generation_output(details, result)
     except InterruptedError as exc:
         return transition_job_status(
             job.pk,
             PipelineJob.Status.CANCELLED,
             message=str(exc) or "Generation cancelled.",
+            error_code="cancelled",
         )
-    except TimeoutError as exc:
+    except LocalImageRuntimeTimeoutError as exc:
         return transition_job_status(
             job.pk,
             PipelineJob.Status.FAILED,
-            message=str(exc),
+            message="Local image generation timed out.",
+            error_code=exc.error_code,
+        )
+    except LocalImageRuntimeError as exc:
+        logger.exception("Local image runtime failed for job_id=%s", job.pk)
+        return transition_job_status(
+            job.pk,
+            PipelineJob.Status.FAILED,
+            message=str(exc)[:500] or "Local image runtime failed.",
+            error_code=exc.error_code,
+        )
+    except TimeoutError:
+        return transition_job_status(
+            job.pk,
+            PipelineJob.Status.FAILED,
+            message="Local inference exceeded its time limit.",
             error_code="inference_timeout",
         )
-    except Exception as exc:
+    except Exception:
         logger.exception("Local inference failed for job_id=%s", job.pk)
         return transition_job_status(
             job.pk,
             PipelineJob.Status.FAILED,
-            message=str(exc)[:500] or "Local inference execution failed.",
+            message="Local inference failed.",
             error_code="inference_failed",
         )
 
@@ -774,6 +1207,7 @@ def execute_generation_job(job_id):
             job.pk,
             PipelineJob.Status.CANCELLED,
             message="Generation cancelled before output persistence.",
+            error_code="cancelled",
         )
 
     if connections["default"].in_atomic_block:
@@ -781,6 +1215,7 @@ def execute_generation_job(job_id):
 
     asset = None
     cancelled_during_persist = False
+    final_job = None
     try:
         uploaded = SimpleUploadedFile(
             result.filename,
@@ -798,30 +1233,36 @@ def execute_generation_job(job_id):
             locked_job = PipelineJob.objects.select_for_update().get(pk=job.pk)
             if locked_job.status != PipelineJob.Status.RUNNING:
                 cancelled_during_persist = True
-            elif not GeneratedClip.objects.filter(generation_job=details, asset=asset).exists():
-                take_number = details.clips.count() + 1
-                GeneratedClip.objects.create(
-                    generation_job=details,
-                    scene=details.scene,
-                    asset=asset,
-                    take_number=take_number,
-                    duration_ms=result.duration_ms,
-                    width=result.width,
-                    height=result.height,
+            else:
+                if not GeneratedClip.objects.filter(generation_job=details, asset=asset).exists():
+                    take_number = _next_generated_take_number(details)
+                    GeneratedClip.objects.create(
+                        generation_job=details,
+                        scene=details.scene,
+                        asset=asset,
+                        take_number=take_number,
+                        duration_ms=result.duration_ms,
+                        width=result.width,
+                        height=result.height,
+                    )
+                    GenerationHistory.objects.create(
+                        project=job.project,
+                        job=locked_job,
+                        actor=job.requested_by,
+                        action=GenerationHistory.Action.COMPLETED,
+                        snapshot={"asset_id": str(asset.pk)},
+                    )
+                final_job = transition_job_status(
+                    job.pk,
+                    PipelineJob.Status.SUCCEEDED,
+                    message="Generation completed and output published.",
                 )
-                GenerationHistory.objects.create(
-                    project=job.project,
-                    job=locked_job,
-                    actor=job.requested_by,
-                    action=GenerationHistory.Action.COMPLETED,
-                    snapshot={"asset_id": str(asset.pk)},
-                )
-    except Exception as exc:
+    except Exception:
         logger.exception("Output persistence failed for job_id=%s", job.pk)
         return transition_job_status(
             job.pk,
             PipelineJob.Status.FAILED,
-            message=str(exc)[:500] or "Failed to persist generated output.",
+            message="Generated output could not be persisted.",
             error_code="output_persistence_failed",
         )
 
@@ -830,13 +1271,10 @@ def execute_generation_job(job_id):
             job.pk,
             PipelineJob.Status.CANCELLED,
             message="Generation cancelled before output commit; published asset retained for explicit cleanup.",
+            error_code="cancelled",
         )
 
-    return transition_job_status(
-        job.pk,
-        PipelineJob.Status.SUCCEEDED,
-        message="Generation completed and output published.",
-    )
+    return final_job
 
 
 def reconcile_interrupted_jobs(*, stale_after_seconds=300):
@@ -858,13 +1296,9 @@ def reconcile_interrupted_jobs(*, stale_after_seconds=300):
     reconciled = 0
     for job in stale_jobs:
         details = getattr(job, "generation_details", None)
-        has_committed_output = (
-            details is not None
-            and details.clips.filter(asset__status=MediaAsset.Status.PUBLISHED).exists()
-        )
+        recoverable_asset = None
         if (
-            not has_committed_output
-            and details is not None
+            details is not None
             and job.status == PipelineJob.Status.RUNNING
         ):
             correlated_asset, corr_key = _find_recoverable_correlated_asset(job, details)
@@ -881,61 +1315,89 @@ def reconcile_interrupted_jobs(*, stale_after_seconds=300):
                             correlated_asset.kind,
                             correlation_key=corr_key,
                         )
-                    with transaction.atomic():
-                        locked_job = PipelineJob.objects.select_for_update().get(pk=job.pk)
-                        if (
-                            locked_job.status == PipelineJob.Status.RUNNING
-                            and correlated_asset.status == MediaAsset.Status.PUBLISHED
-                            and correlated_asset.project_id == job.project_id
-                            and not GeneratedClip.objects.filter(asset=correlated_asset).exists()
-                        ):
-                            meta = correlated_asset.metadata or {}
-                            streams = meta.get("streams") or []
-                            first_stream = streams[0] if streams else {}
-                            GeneratedClip.objects.get_or_create(
-                                generation_job=details,
-                                asset=correlated_asset,
-                                defaults={
-                                    "scene": details.scene,
-                                    "take_number": details.clips.count() + 1,
-                                    "duration_ms": meta.get("duration_ms"),
-                                    "width": first_stream.get("width"),
-                                    "height": first_stream.get("height"),
-                                },
-                            )
-                            GenerationHistory.objects.create(
-                                project=job.project,
-                                job=locked_job,
-                                actor=job.requested_by,
-                                action=GenerationHistory.Action.COMPLETED,
-                                snapshot={"asset_id": str(correlated_asset.pk), "recovered": True},
-                            )
-                            has_committed_output = True
+                    if (
+                        correlated_asset.status == MediaAsset.Status.PUBLISHED
+                        and correlated_asset.project_id == job.project_id
+                    ):
+                        recoverable_asset = correlated_asset
                 except Exception:
                     logger.exception(
                         "Could not recover correlated asset during reconciliation (job_id=%s); retaining asset.",
                         job.pk,
                     )
 
-        if has_committed_output and job.status == PipelineJob.Status.RUNNING:
+        with transaction.atomic():
+            locked_job = PipelineJob.objects.select_for_update().get(pk=job.pk)
+            if locked_job.status not in {
+                PipelineJob.Status.VALIDATING,
+                PipelineJob.Status.RUNNING,
+                PipelineJob.Status.CANCEL_REQUESTED,
+            }:
+                continue
+
+            if (
+                locked_job.status == PipelineJob.Status.RUNNING
+                and recoverable_asset is not None
+                and not GeneratedClip.objects.filter(asset=recoverable_asset).exists()
+            ):
+                meta = recoverable_asset.metadata or {}
+                streams = meta.get("streams") or []
+                first_stream = streams[0] if streams else {}
+                _clip, created = GeneratedClip.objects.get_or_create(
+                    generation_job=details,
+                    asset=recoverable_asset,
+                    defaults={
+                        "scene": details.scene,
+                        "take_number": details.clips.count() + 1,
+                        "duration_ms": meta.get("duration_ms"),
+                        "width": first_stream.get("width"),
+                        "height": first_stream.get("height"),
+                    },
+                )
+                if created:
+                    GenerationHistory.objects.create(
+                        project=job.project,
+                        job=locked_job,
+                        actor=job.requested_by,
+                        action=GenerationHistory.Action.COMPLETED,
+                        snapshot={
+                            "asset_id": str(recoverable_asset.pk),
+                            "recovered": True,
+                        },
+                    )
+
+            has_committed_output = (
+                details is not None
+                and details.clips.filter(
+                    asset__status=MediaAsset.Status.PUBLISHED
+                ).exists()
+            )
+            if (
+                locked_job.status == PipelineJob.Status.RUNNING
+                and has_committed_output
+            ):
+                transition_job_status(
+                    job.pk,
+                    PipelineJob.Status.SUCCEEDED,
+                    message="Completed during worker restart reconciliation (output already published).",
+                )
+                reconciled += 1
+                continue
+
+            target = (
+                PipelineJob.Status.CANCELLED
+                if locked_job.status == PipelineJob.Status.CANCEL_REQUESTED
+                else PipelineJob.Status.FAILED
+            )
             transition_job_status(
                 job.pk,
-                PipelineJob.Status.SUCCEEDED,
-                message="Completed during worker restart reconciliation (output already published).",
+                target,
+                message="Job reconciled after worker interruption.",
+                error_code=(
+                    "cancelled"
+                    if target == PipelineJob.Status.CANCELLED
+                    else "worker_interrupted"
+                ),
             )
             reconciled += 1
-            continue
-
-        target = (
-            PipelineJob.Status.CANCELLED
-            if job.status == PipelineJob.Status.CANCEL_REQUESTED
-            else PipelineJob.Status.FAILED
-        )
-        transition_job_status(
-            job.pk,
-            target,
-            message="Job reconciled after worker interruption.",
-            error_code="worker_interrupted" if target == PipelineJob.Status.FAILED else "",
-        )
-        reconciled += 1
     return reconciled

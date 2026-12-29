@@ -3,14 +3,17 @@
 > [!IMPORTANT]
 > **STATUS: NOT EXECUTED — DBA REVIEW AND APPROVAL REQUIRED.**
 > No SQL in this document has been executed against PostgreSQL.
+> All mutating SQL below is scoped to `test_visionforge_ai` and `visionforge_test`. Never execute provisioning, grant, revoke, or rollback statements against `visionforge_ai`; its checks in this document are read-only.
 
 ## Process Stages
 
 1. **DBA Review:** Run the read-only preflight queries below as a DBA/superuser to inspect existing cluster roles, `pg_database.datacl`, and `pg_auth_members`.
 2. **DBA Approval:** Confirm no conflict with existing roles, monitoring, backup, or maintenance workflows.
 3. **Provisioning Execution:** Execute the creation and grant statements below as DBA.
-4. **Application Verification:** Configure `TEST_DB_NAME`, `TEST_DB_USER`, and `TEST_DB_PASSWORD` in `.env` (untracked) and run the verification queries.
-5. **Test Execution:** Run Django tests using `--settings=config.settings_test --keepdb`.
+4. **Application Verification:** Configure `TEST_DB_NAME`, `TEST_DB_USER`, and `TEST_DB_PASSWORD` in the application's untracked environment configuration and run the verification queries.
+5. **Test Execution:** After DBA approval and provisioning, run Django tests using `--settings=config.settings_test --keepdb`. The application accepts only `TEST_DB_NAME=test_visionforge_ai` and `TEST_DB_USER=visionforge_test`; `SafeTestRunner` checks identity before migrations.
+
+`SafeTestRunner` also requires the pre-created database (`--keepdb`), uses a temporary media directory, and `settings_test.py` configures a process-local memory cache. Database-independent unit modules use their own isolated Python processes and do not require this PostgreSQL provisioning.
 
 ---
 
@@ -60,31 +63,63 @@ CREATE DATABASE test_visionforge_ai
     WITH OWNER = visionforge_test
     ENCODING = 'UTF8';
 
--- 3. Restrict test_visionforge_ai to visionforge_test only
-REVOKE ALL ON DATABASE test_visionforge_ai FROM PUBLIC;
-GRANT ALL ON DATABASE test_visionforge_ai TO visionforge_test;
+-- 3. Restrict database-level privileges to the test role.
+--    This explicitly revokes PUBLIC CONNECT, CREATE, and TEMP.
+REVOKE CONNECT, CREATE, TEMP ON DATABASE test_visionforge_ai FROM PUBLIC;
+GRANT CONNECT, TEMP ON DATABASE test_visionforge_ai TO visionforge_test;
+
+-- In a psql session connected to test_visionforge_ai:
+\connect test_visionforge_ai
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+GRANT USAGE, CREATE ON SCHEMA public TO visionforge_test;
 ```
 
-### Ownership & `pg_database_owner` Notes (PostgreSQL 15–18)
-- In PostgreSQL 15+, the `public` schema is owned by `pg_database_owner` with default ACL `{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}`.
-- Because `visionforge_test` is the `OWNER` of `test_visionforge_ai`, `visionforge_test` automatically holds `pg_database_owner` (`USAGE` + `CREATE` on `public` inside `test_visionforge_ai` only), which is sufficient for Django 5.2.19 migrations, tables, indexes, sequences, and triggers (`projects_promptrevision_immutability_guard`).
-- `visionforge_test` receives **zero** ownership or DML/DDL privileges on `visionforge_ai`.
+### `PUBLIC` Schema Privileges
+
+PostgreSQL 15+ commonly grants `PUBLIC` `USAGE` on the `public` schema but not `CREATE`; older clusters may grant both. The explicit `REVOKE CREATE ON SCHEMA public FROM PUBLIC` above makes schema creation private across defaults. The explicit `USAGE, CREATE` grant gives `visionforge_test` the schema rights Django migrations require.
+
+The test role must have no direct or transitive membership, including a `SET ROLE` path, that grants access to the application database or its objects. Verify this during preflight and stop if it is not true.
 
 ---
 
-## 3. Optional `PUBLIC` `CONNECT`/`TEMP` Revocation on `visionforge_ai`
+## 3. Application Database Isolation Check (Read-Only)
 
-> [!WARNING]
-> Do **not** execute this section unless the DBA has confirmed all legitimate local monitoring, backup (`pg_dump`), health-check, and maintenance roles and granted them explicit `CONNECT` first. Superusers bypass `PUBLIC` restrictions, but non-superuser maintenance/monitoring roles do not.
+The provisioning package must not change privileges on `visionforge_ai`. As a DBA, inspect its current ACL and test-role memberships. If the test role can connect to `visionforge_ai`, or can assume another role that can, stop and request separate DBA remediation; do not revoke or rewrite application-database privileges as part of this package.
+
+The recursive membership query uses `pg_auth_members.inherit_option` and `set_option` (available in PostgreSQL 16 and later, including PostgreSQL 18) to inspect inherited and `SET ROLE` paths.
 
 ```sql
--- OPTIONAL (only after DBA audits all non-superuser roles needing visionforge_ai):
-GRANT CONNECT ON DATABASE visionforge_ai TO visionforge_app;
--- Add any verified non-superuser monitoring/backup roles here before revoking PUBLIC:
--- GRANT CONNECT ON DATABASE visionforge_ai TO <monitoring_or_backup_role>;
+SELECT datname, datacl,
+       has_database_privilege('visionforge_test', datname, 'CONNECT') AS test_role_can_connect
+FROM pg_database
+WHERE datname = 'visionforge_ai';
 
-REVOKE CONNECT, TEMP ON DATABASE visionforge_ai FROM PUBLIC;
-REVOKE ALL ON DATABASE visionforge_ai FROM visionforge_test;
+WITH RECURSIVE role_paths(role_oid, role_name, role_path, can_set_role, inherits_privileges) AS (
+    SELECT r.oid, r.rolname, ARRAY[r.oid]::oid[], TRUE, r.rolinherit
+    FROM pg_roles r
+    WHERE r.rolname = 'visionforge_test'
+
+    UNION ALL
+
+    SELECT granted.oid,
+           granted.rolname,
+           rp.role_path || granted.oid,
+           rp.can_set_role AND am.set_option,
+           rp.inherits_privileges AND am.inherit_option
+    FROM role_paths rp
+    JOIN pg_auth_members am ON am.member = rp.role_oid
+    JOIN pg_roles granted ON granted.oid = am.roleid
+    WHERE granted.oid <> ALL(rp.role_path)
+)
+SELECT role_name,
+       can_set_role,
+       inherits_privileges,
+       has_database_privilege(role_oid, 'visionforge_ai', 'CONNECT') AS can_connect_to_app_db
+FROM role_paths
+WHERE role_name = 'visionforge_test'
+   OR can_set_role
+   OR inherits_privileges
+ORDER BY role_name;
 ```
 
 ---
@@ -96,12 +131,29 @@ SELECT d.datname,
        pg_get_userbyid(d.datdba) AS owner,
        d.datacl,
        has_database_privilege('visionforge_test', 'test_visionforge_ai', 'CONNECT') AS test_conn_test_db,
+       has_database_privilege('visionforge_test', 'test_visionforge_ai', 'TEMP') AS test_temp_test_db,
        has_database_privilege('visionforge_test', 'test_visionforge_ai', 'CREATE') AS test_create_test_db,
-       has_database_privilege('visionforge_test', 'visionforge_ai', 'CONNECT') AS test_conn_app_db,
-       has_database_privilege('visionforge_app', 'test_visionforge_ai', 'CONNECT') AS app_conn_test_db
+       EXISTS (
+           SELECT 1
+           FROM aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) AS acl
+           WHERE acl.grantee = 0 AND acl.privilege_type IN ('CONNECT', 'TEMP', 'CREATE')
+       ) AS public_has_database_privilege
 FROM pg_database d
-WHERE d.datname IN ('visionforge_ai', 'test_visionforge_ai')
+WHERE d.datname = 'test_visionforge_ai'
 ORDER BY d.datname;
+
+-- Connect to test_visionforge_ai before checking the public schema:
+\connect test_visionforge_ai
+SELECT n.nspname, n.nspacl,
+       has_schema_privilege('visionforge_test', n.oid, 'USAGE') AS test_role_usage,
+       has_schema_privilege('visionforge_test', n.oid, 'CREATE') AS test_role_create,
+       EXISTS (
+           SELECT 1
+           FROM aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) AS acl
+           WHERE acl.grantee = 0 AND acl.privilege_type = 'CREATE'
+       ) AS public_can_create
+FROM pg_namespace n
+WHERE n.nspname = 'public';
 ```
 
 ---

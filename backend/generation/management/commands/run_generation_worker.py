@@ -1,6 +1,8 @@
+import math
 import time
 
-from django.core.management.base import BaseCommand
+from django.conf import settings
+from django.core.management.base import BaseCommand, CommandError
 
 from generation.services import (
     claim_next_generation_job,
@@ -10,7 +12,10 @@ from generation.services import (
 
 
 class Command(BaseCommand):
-    help = "Run the local-first FIFO generation worker with startup crash reconciliation."
+    help = (
+        "Run the local-first FIFO generation worker with startup crash reconciliation. "
+        "Uses the Django settings module selected for this command."
+    )
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -32,6 +37,16 @@ class Command(BaseCommand):
         )
 
     def handle(self, *_args, **options):
+        if options["stale_seconds"] < 1:
+            raise CommandError("--stale-seconds must be at least 1.")
+        if not math.isfinite(options["poll_interval"]):
+            raise CommandError("--poll-interval must be finite.")
+
+        settings_module = getattr(settings, "SETTINGS_MODULE", None)
+        if not settings_module:
+            raise CommandError("A Django settings module must be selected.")
+        self.stdout.write(f"Using Django settings module: {settings_module}")
+
         reconciled = reconcile_interrupted_jobs(
             stale_after_seconds=options["stale_seconds"]
         )
